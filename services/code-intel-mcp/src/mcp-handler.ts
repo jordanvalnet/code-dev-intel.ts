@@ -38,10 +38,9 @@ const CODE_INTEL_USAGE_INSTRUCTIONS = [
   '- who implements an interface/abstract/port -> findImplementations',
   '- what a file imports / coupling -> dependencyGraph; blast radius of changed files -> impactedFiles',
   '',
-  '- non-symbol text (string literals, comments, config keys, TODOs) -> searchText: literal first, regex when',
-  '  the literal search finds nothing; read `mode` and `notice` in its result before concluding something is absent',
-  '',
-  'Reach for Grep only for non-symbol text (string literals, comments, config keys, TODOs).'
+  'Use searchText or Grep only for non-symbol text (string literals, comments, config keys, TODOs).',
+  'searchText matches literal text first and runs a regex only when that finds nothing; read `mode` and',
+  '`notice` in its result before concluding that something is absent.'
 ].join('\n');
 
 function createJsonRpcError(code: number, message: string, id: JsonRpcId = null, data?: unknown): JsonRpcResponse {

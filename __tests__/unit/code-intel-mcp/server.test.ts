@@ -636,6 +636,11 @@ describe('mcp skeleton server', () => {
     expect(invalid.result.isError).toBe(true);
     expect(invalid.result.content[0]?.text).toContain('not a valid ripgrep regex');
 
+    // A string is refused, not silently read as "omitted" (which would allow regex matches).
+    const stringOption = await call({ query: 'buildGreeting|noSuchName', options: { regex: 'false' } });
+    expect(stringOption.result.isError).toBe(true);
+    expect(stringOption.result.content[0]?.text).toContain('options.regex must be a boolean');
+
     await close();
     runningServer = undefined;
   });
