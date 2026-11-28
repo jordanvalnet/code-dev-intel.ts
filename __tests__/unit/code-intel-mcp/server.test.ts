@@ -346,6 +346,7 @@ describe('mcp skeleton server', () => {
     const textSpy = vi.spyOn(textSearchService, 'searchTextWithRipgrep').mockReturnValue({
       query: 'buildGreeting',
       engine: 'ripgrep',
+      mode: 'literal',
       matches: [
         {
           filePath: 'src/usage.ts',
@@ -601,10 +602,72 @@ describe('mcp skeleton server', () => {
     runningServer = undefined;
   });
 
+  it('runs a regex-looking query over MCP as a regex when it has no literal match, and says so in the result', async () => {
+    const { baseUrl, close } = await startServer();
+    const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
+
+    const call = async (args: Record<string, unknown>) => {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 7,
+          method: 'tools/call',
+          params: { name: 'searchText', arguments: { workspaceRoot, ...args } }
+        })
+      });
+      return (await response.json()) as {
+        result: {
+          isError: boolean;
+          content: Array<{ text: string }>;
+          structuredContent: { mode: string; matches: Array<{ filePath: string }>; notice?: string };
+        };
+      };
+    };
+
+    const auto = await call({ query: 'buildGreeting|noSuchName' });
+    expect(auto.result.isError).toBe(false);
+    expect(auto.result.structuredContent.mode).toBe('regex');
+    expect(auto.result.structuredContent.matches.length).toBeGreaterThan(0);
+    expect(auto.result.structuredContent.notice).toContain('run as a ripgrep regex');
+
+    const invalid = await call({ query: 'buildGreeting(', options: { regex: true } });
+    expect(invalid.result.isError).toBe(true);
+    expect(invalid.result.content[0]?.text).toContain('not a valid ripgrep regex');
+
+    await close();
+    runningServer = undefined;
+  });
+
+  it('declares the regex option of searchText in the MCP input schema', async () => {
+    const { baseUrl, close } = await startServer();
+
+    const response = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 8, method: 'tools/list', params: {} })
+    });
+    const json = (await response.json()) as {
+      result: { tools: Array<{ name: string; description: string; inputSchema: { properties: Record<string, unknown> } }> };
+    };
+    const searchTextTool = json.result.tools.find((tool) => tool.name === 'searchText');
+
+    expect(searchTextTool?.inputSchema.properties.options).toMatchObject({
+      properties: { regex: { type: 'boolean' }, searchPath: { type: 'string' } }
+    });
+    expect(searchTextTool?.description).toContain('LITERAL text first');
+    expect(searchTextTool?.description).not.toContain('text/regex search');
+
+    await close();
+    runningServer = undefined;
+  });
+
   it('resolves text search through searchText endpoint', async () => {
     const textSpy = vi.spyOn(textSearchService, 'searchTextWithRipgrep').mockReturnValue({
       query: 'buildGreeting',
       engine: 'ripgrep',
+      mode: 'literal',
       matches: [
         {
           filePath: 'src/usage.ts',

@@ -245,8 +245,12 @@ export interface TextMatch {
 export interface TextSearchResult {
   query: string;
   engine: 'ripgrep' | 'node-fallback';
+  /** How `query` was matched: as a literal string, or as a ripgrep (Rust) regular expression. */
+  mode: 'literal' | 'regex';
   matches: TextMatch[];
   engineFallbackReason?: string;
+  /** Anything about how the search ran that the caller should know before trusting the matches, or their absence. */
+  notice?: string;
 }
 
 export interface HealthResponse {

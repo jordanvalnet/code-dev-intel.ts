@@ -3,6 +3,7 @@ import {
   resetBundledRipgrepPathCacheForTests,
   resetRipgrepRunnerForTests,
   searchTextWithRipgrep,
+  TextSearchQueryError,
   setRipgrepRunnerForTests
 } from '../../../services/code-intel-mcp/src/search-text-service.ts';
 import { mkdtempSync, writeFileSync, mkdirSync } from 'node:fs';
@@ -237,5 +238,200 @@ describe('search-text-service', () => {
     expect(result.engine).toBe('node-fallback');
     expect(result.matches.length).toBe(1);
     expect(result.matches[0]?.filePath).toBe('src/included.ts');
+  });
+
+  describe('literal and regex modes (regression: a regex query used to return [] silently)', () => {
+    // Real runner and real bundled ripgrep: these behaviours depend on how ripgrep itself
+    // treats the pattern, which a mocked runner cannot show.
+    function createModesFixture(): string {
+      const root = mkdtempSync(join(tmpdir(), 'dev-intel-text-search-modes-'));
+      mkdirSync(join(root, 'src'), { recursive: true });
+      writeFileSync(join(root, 'src', 'repo.ts'), 'export async function recordVisit(id: string) {}\n', 'utf8');
+      writeFileSync(join(root, 'src', 'use.ts'), 'await repo.recordVisit(id);\nconst visitLabel = 1;\n', 'utf8');
+      return root;
+    }
+
+    function filePathsOf(result: { matches: Array<{ filePath: string }> }): string[] {
+      return [...new Set(result.matches.map((match) => match.filePath))].sort();
+    }
+
+    it('matches a plain query literally, without a notice', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'recordVisit');
+
+      expect(result.engine).toBe('ripgrep');
+      expect(result.mode).toBe('literal');
+      expect(filePathsOf(result)).toEqual(['src/repo.ts', 'src/use.ts']);
+      expect(result.notice).toBeUndefined();
+    });
+
+    it('keeps the literal reading when it finds something, even with regex characters in the query', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'recordVisit(');
+
+      expect(result.mode).toBe('literal');
+      expect(filePathsOf(result)).toEqual(['src/repo.ts', 'src/use.ts']);
+      expect(result.notice).toBeUndefined();
+    });
+
+    it.each([
+      ['an alternation', 'recordVisit|otherName', ['src/repo.ts', 'src/use.ts']],
+      ['word boundaries', '\\bvisitLabel\\b', ['src/use.ts']],
+      ['an escaped parenthesis', 'repo\\.recordVisit\\(', ['src/use.ts']]
+    ])('runs a query with %s as a regex when it has no literal match, and says so', (_label, query, expected) => {
+      const result = searchTextWithRipgrep(createModesFixture(), query);
+
+      expect(result.engine).toBe('ripgrep');
+      expect(result.mode).toBe('regex');
+      expect(filePathsOf(result)).toEqual(expected);
+      expect(result.notice).toContain('run as a ripgrep regex');
+    });
+
+    it('says when a regex-looking query matches neither literally nor as a regex', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'notHere|norThere');
+
+      expect(result.mode).toBe('regex');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toContain('neither as literal text nor as a ripgrep regex');
+    });
+
+    it('says when a regex-looking query has no literal match and is not a valid regex', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'notHere(');
+
+      expect(result.mode).toBe('literal');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toContain('not a valid ripgrep regex');
+      expect(result.notice).toContain('unclosed group');
+    });
+
+    it('gives no notice for a plain query that simply matches nothing', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'notHereAtAll');
+
+      expect(result.mode).toBe('literal');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toBeUndefined();
+    });
+
+    it('with regex: false, never runs the regex, and points to the option', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'recordVisit|otherName', 200, undefined, {
+        regex: false
+      });
+
+      expect(result.mode).toBe('literal');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toContain('options.regex');
+    });
+
+    it('with regex: true, runs the regex only', () => {
+      const result = searchTextWithRipgrep(createModesFixture(), 'vis.tLabel', 200, undefined, { regex: true });
+
+      expect(result.mode).toBe('regex');
+      expect(filePathsOf(result)).toEqual(['src/use.ts']);
+      expect(result.notice).toBeUndefined();
+    });
+
+    it('with regex: true, rejects an invalid regex instead of returning no matches', () => {
+      const run = () => searchTextWithRipgrep(createModesFixture(), 'recordVisit(', 200, undefined, { regex: true });
+
+      expect(run).toThrow(TextSearchQueryError);
+      expect(run).toThrow(/not a valid ripgrep regex: unclosed group/);
+    });
+
+    it('passes --fixed-strings for the literal search and drops it for the regex retry', () => {
+      const argsSeen: string[][] = [];
+      setRipgrepRunnerForTests((_command, args) => {
+        argsSeen.push([...args]);
+        return { status: 1, stdout: '', stderr: '' };
+      });
+
+      searchTextWithRipgrep(createWorkspaceFixture(), 'a|b');
+
+      expect(argsSeen).toHaveLength(2);
+      expect(argsSeen[0]).toContain('--fixed-strings');
+      expect(argsSeen[1]).not.toContain('--fixed-strings');
+      // The query stays a '-e' operand in both runs.
+      for (const args of argsSeen) {
+        expect(args[args.indexOf('-e') + 1]).toBe('a|b');
+      }
+    });
+
+    it('does not retry a plain query as a regex', () => {
+      let runs = 0;
+      setRipgrepRunnerForTests(() => {
+        runs += 1;
+        return { status: 1, stdout: '', stderr: '' };
+      });
+
+      searchTextWithRipgrep(createWorkspaceFixture(), 'foo.bar');
+
+      expect(runs).toBe(1);
+    });
+  });
+
+  describe('scope and partial results', () => {
+    it('accepts a file as searchPath', () => {
+      const workspaceRoot = mkdtempSync(join(tmpdir(), 'dev-intel-text-search-file-scope-'));
+      mkdirSync(join(workspaceRoot, 'src'), { recursive: true });
+      writeFileSync(join(workspaceRoot, 'src', 'keep.ts'), 'patchProfile();\n', 'utf8');
+      writeFileSync(join(workspaceRoot, 'src', 'other.ts'), 'patchProfile();\n', 'utf8');
+
+      const result = searchTextWithRipgrep(workspaceRoot, 'patchProfile', 200, 'src/keep.ts');
+
+      expect(result.matches.map((match) => match.filePath)).toEqual(['src/keep.ts']);
+      expect(result.notice).toBeUndefined();
+    });
+
+    it('says when searchPath does not exist and the whole workspace was searched', () => {
+      const result = searchTextWithRipgrep(createWorkspaceFixture(), 'buildGreeting', 200, 'no/such/dir');
+
+      expect(result.matches.map((match) => match.filePath)).toEqual(['src/file.ts']);
+      expect(result.notice).toContain('searchPath "no/such/dir"');
+      expect(result.notice).toContain('whole workspace');
+    });
+
+    it('keeps the matches of a ripgrep run that could not read every path (status 2)', () => {
+      setRipgrepRunnerForTests(() => ({
+        status: 2,
+        stdout: "src/file.ts:1:17:const message = buildGreeting('A');",
+        stderr: 'rg: src/locked.ts: Access is denied. (os error 5)\n'
+      }));
+
+      const result = searchTextWithRipgrep(createWorkspaceFixture(), 'buildGreeting');
+
+      expect(result.engine).toBe('ripgrep');
+      expect(result.matches.map((match) => match.filePath)).toEqual(['src/file.ts']);
+      expect(result.notice).toContain('could not read every path');
+      expect(result.notice).toContain('Access is denied');
+    });
+  });
+
+  describe('node fallback and regex', () => {
+    const ripgrepMissing = () => ({
+      status: null,
+      stdout: '',
+      stderr: 'spawn rg ENOENT',
+      error: new Error('spawn rg ENOENT')
+    });
+
+    it('does not run a regex and says nothing was searched when regex: true', () => {
+      setRipgrepRunnerForTests(ripgrepMissing);
+
+      const result = searchTextWithRipgrep(createWorkspaceFixture(), 'build\\w+', 200, undefined, { regex: true });
+
+      expect(result.engine).toBe('node-fallback');
+      expect(result.mode).toBe('regex');
+      expect(result.matches).toEqual([]);
+      expect(result.engineFallbackReason).toContain('ENOENT');
+      expect(result.notice).toContain('Nothing was searched');
+    });
+
+    it('says a regex-looking query with no literal match was not run as a regex', () => {
+      setRipgrepRunnerForTests(ripgrepMissing);
+
+      const result = searchTextWithRipgrep(createWorkspaceFixture(), 'buildGreeting|other');
+
+      expect(result.engine).toBe('node-fallback');
+      expect(result.mode).toBe('literal');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toContain('matches literal text only');
+    });
   });
 });

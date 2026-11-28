@@ -26,7 +26,7 @@ import {
   getSymbolContent
 } from './typescript-symbol-service.ts';
 import { searchStructWithAstGrep } from './ast-grep-service.ts';
-import { searchTextWithRipgrep } from './search-text-service.ts';
+import { searchTextWithRipgrep, TextSearchQueryError } from './search-text-service.ts';
 import { findDuplicates } from './duplicate-detection-service.ts';
 import { calculateWorkspaceImpactedFiles } from '../../indexer/src/impacted-files-engine.ts';
 import { HttpError, resolveAndValidateWorkspaceRoot } from './server-utils.ts';
@@ -119,6 +119,7 @@ function createTextPayload(request: ToolRequest): ToolResponse {
       data: {
         query: '',
         engine: 'ripgrep',
+        mode: 'literal',
         matches: []
       },
       error: 'query is required for searchText'
@@ -135,7 +136,23 @@ function createTextPayload(request: ToolRequest): ToolResponse {
     ? searchPathOption.trim()
     : undefined;
 
-  const result = searchTextWithRipgrep(request.workspaceRoot, request.query, maxResults, searchPath);
+  const regexOption = request.options?.regex;
+  const regex = typeof regexOption === 'boolean' ? regexOption : undefined;
+
+  let result: TextSearchResult;
+  try {
+    result = searchTextWithRipgrep(request.workspaceRoot, request.query, maxResults, searchPath, { regex });
+  } catch (error) {
+    if (error instanceof TextSearchQueryError) {
+      return {
+        ok: false,
+        tool: 'searchText',
+        data: { query: request.query, engine: 'ripgrep', mode: 'regex', matches: [] },
+        error: error.message
+      };
+    }
+    throw error;
+  }
 
   return {
     ok: true,

@@ -4,6 +4,17 @@ All notable changes to this package are documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`searchText` no longer answers "no match" to a regex query without saying why.** The tool was described as a "text/regex search", but it always matched the query as literal text. A query such as `foo|bar`, `\bfoo\b` or `foo\(` therefore returned no matches, with no error and no hint, even where `foo` existed. That is indistinguishable from "this code does not exist". Now the query is matched literally first. When that finds nothing and the query uses regex syntax, it is run again as a ripgrep (Rust) regex, and the result says so. A literal hit always wins, so `foo(` still finds `foo(`.
+- **`searchText` keeps the matches ripgrep found when it could not read every path.** ripgrep exits with status 2 both for a fatal error and for "searched, but some paths were unreadable". Both used to send the search to the slower node fallback engine and drop what ripgrep had found. Now the matches are kept, and `notice` says some may be missing.
+- **`searchText` accepts a file as `options.searchPath`**, as its description already said. A file used to be silently replaced by the whole workspace, and a path that does not exist still is, but `notice` now says so.
+
+### Added
+
+- **`searchText` `options.regex`.** `true` runs the query as a ripgrep regex only, and an invalid regex is an error (`isError` over MCP, `ok: false` over HTTP) instead of an empty result. `false` matches literal text only. Omitted, it is literal first, then regex as above.
+- **`searchText` results carry `mode` (`'literal'` or `'regex'`), and `notice` whenever something changes how to read the matches or their absence.** The node fallback engine matches literal text only and says so rather than return an empty result for a regex. The tool description and the MCP `initialize` instructions tell agents to read both before concluding that something is absent.
+
 ## 0.6.0 - 2026-11-22
 
 Node 22.12 or later is now required (breaking, details under Changed). This is the first release published by CI, with a provenance attestation that `npm audit signatures` verifies. No change to the tools or their output. 0.5.1 was tagged but never published to npm: its security fixes reach npm with this release.
