@@ -315,18 +315,23 @@ How the query is matched, set by `options.regex`:
 
 | `options.regex` | Behaviour |
 | --- | --- |
-| omitted (default) | Literal text first. When that finds nothing and the query uses regex syntax (`\ \| ^ $ * + ? ( ) [ ] { }`), the query is run again as a ripgrep (Rust) regex. A literal hit always wins, so `foo(` still finds `foo(`. |
+| omitted (default) | Literal text first. When that finds nothing and the query uses regex syntax (`\ \| ^ $ * + ? ( ) [ ] { }`), the query is run again as a ripgrep (Rust) regex. A literal hit always wins, so `foo(` still finds `foo(`. A query that, read as a regex, would match the empty string and so every line (`isReady \|\| isLoaded`, `a*`) is not retried. |
 | `true` | Regex only. An invalid regex is an error (`isError` over MCP, `ok: false` over HTTP), never an empty result. |
 | `false` | Literal only. A regex-looking query with no match gets a `notice` pointing to the option. |
 
+Any other value of `options.regex` (a string such as `"false"`) is an error.
+
 The result always says what was done. `mode` is `'literal'` or `'regex'`. `notice` is there whenever something changes how to read the matches, or their absence:
 
-- the query was run as a regex after no literal match, or matched neither way, or is not a valid regex;
-- `searchPath` does not exist, so the whole workspace was searched;
-- ripgrep could not read every path, so the matches it did find are kept but some may be missing;
-- the node fallback engine, which matches literal text only, could not run a regex.
+- the query was run as a regex after no literal match, matched neither way, is not a valid regex, or was not retried because it would match every line;
+- `searchPath` does not exist, so the whole workspace was searched; or it is a file the search ignores (`.gitignore`, `node_modules`, `dist`…), so nothing was searched; or it is a directory under such a path and nothing matched;
+- ripgrep could not read every path, or its output exceeded `CODE_INTEL_SPAWN_MAX_BUFFER`, so the matches it did find are kept but some may be missing;
+- ripgrep printed lines that are not matches, such as "binary file matches";
+- the node fallback engine, which matches literal text only, could not run a regex, or could not read some files.
 
-`options.searchPath` takes a workspace-relative directory or file.
+`options.searchPath` takes a workspace-relative directory or file. A file is searched whatever its type, unless the search ignores it.
+
+`CODE_INTEL_SPAWN_TIMEOUT` is one budget for the whole search: when the literal search uses it up, the regex retry does not run, and `notice` says so.
 
 The ripgrep binary is bundled via `@vscode/ripgrep`, so the tool works out of the box on Windows, macOS, and Linux without `rg` on the PATH. Override with `CODE_INTEL_RIPGREP_PATH` if needed.
 
@@ -361,7 +366,7 @@ Prefer:
 - findDefinitions/findReferences for symbol tracing
 - dependencyGraph for module flow
 - searchStruct for AST-shaped patterns
-- searchText only for literal text queries
+- searchText only for non-symbol text, reading `mode` and `notice` before concluding something is absent
 ```
 
 ### Review-focused prompt snippet

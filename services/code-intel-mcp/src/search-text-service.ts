@@ -6,6 +6,7 @@ import { assertWithinWorkspace } from './safe-path.ts';
 import { isCommandUnavailableError, isSpawnTimeoutError, safeSpawnSync } from './safe-spawn.ts';
 import { collectWorkspaceFiles } from './file-collection.ts';
 import { logger } from './logger.ts';
+import picomatch from 'picomatch';
 
 const DEFAULT_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs', '.json']);
 const DEFAULT_MAX_RESULTS = 200;
@@ -109,15 +110,34 @@ export function resetRipgrepRunnerForTests(): void {
   ripgrepRunner = defaultRipgrepRunner;
 }
 
+// With --null, ripgrep prints `path\0line:column:text`, so neither a Windows drive letter
+// nor a ':' inside a file name (legal on Linux and macOS) can be read as the line number.
+// The ':'-separated form is kept for a CODE_INTEL_RIPGREP_PATH binary that prints it.
 const RIPGREP_LINE_REGEX = /^((?:[A-Za-z]:)?[^:]+):(\d+):(\d+):(.*)$/;
+const RIPGREP_AFTER_NULL_REGEX = /^(\d+):(\d+):(.*)$/;
 
 function parseRipgrepLine(workspaceRoot: string, line: string): TextMatch | undefined {
-  const match = RIPGREP_LINE_REGEX.exec(line);
-  if (!match) {
-    return undefined;
+  let filePath: string | undefined;
+  let lineRaw: string | undefined;
+  let columnRaw: string | undefined;
+  let snippet: string | undefined;
+
+  const nullIndex = line.indexOf('\0');
+  if (nullIndex > 0) {
+    const rest = RIPGREP_AFTER_NULL_REGEX.exec(line.slice(nullIndex + 1));
+    if (!rest) {
+      return undefined;
+    }
+    filePath = line.slice(0, nullIndex);
+    [, lineRaw, columnRaw, snippet] = rest;
+  } else {
+    const match = RIPGREP_LINE_REGEX.exec(line);
+    if (!match) {
+      return undefined;
+    }
+    [, filePath, lineRaw, columnRaw, snippet] = match;
   }
 
-  const [, filePath, lineRaw, columnRaw, snippet] = match;
   if (!filePath || !lineRaw || !columnRaw) {
     return undefined;
   }
@@ -136,27 +156,37 @@ function parseRipgrepLine(workspaceRoot: string, line: string): TextMatch | unde
   };
 }
 
+const DEFAULT_EXCLUDE_GLOBS = ['**/.git/**', '**/node_modules/**', '**/dist/**', '**/coverage/**', '**/.next/**'];
+const EXCLUDED_DESCRIPTION = '.gitignore, or the default excludes .git, node_modules, dist, coverage and .next';
+
 interface SearchScope {
+  kind: 'workspace' | 'directory' | 'file';
   includePaths: string[];
+  /** Canonical absolute path of the directory or file searched. */
+  absolutePath?: string;
+  /** Workspace-relative, '/'-separated path of the directory or file searched. */
+  relativePath?: string;
   /** Set when the requested searchPath could not be used and the whole workspace was searched instead. */
   notice?: string;
+  /** Added to a result without matches: the directory searched lies under a path the search ignores. */
+  noMatchHint?: string;
+}
+
+function nodeExcludePatterns(workspaceRoot: string): string[] {
+  return [...DEFAULT_EXCLUDE_GLOBS, ...loadGitignoreExcludePatterns(workspaceRoot)];
+}
+
+function isExcludedByNodeRules(workspaceRoot: string, relativePath: string): boolean {
+  return picomatch(nodeExcludePatterns(workspaceRoot))(relativePath);
 }
 
 function collectFiles(rootPath: string, includePaths: string[]): string[] {
   const canonicalRoot = assertWithinWorkspace(rootPath, '.');
-  const gitignorePatterns = loadGitignoreExcludePatterns(canonicalRoot);
 
   return collectWorkspaceFiles({
     workspaceRoot: canonicalRoot,
     includePaths,
-    excludePatterns: [
-      '**/.git/**',
-      '**/node_modules/**',
-      '**/dist/**',
-      '**/coverage/**',
-      '**/.next/**',
-      ...gitignorePatterns
-    ],
+    excludePatterns: nodeExcludePatterns(canonicalRoot),
     allowedExtensions: DEFAULT_EXTENSIONS
   });
 }
@@ -164,23 +194,45 @@ function collectFiles(rootPath: string, includePaths: string[]): string[] {
 function resolveSearchScope(workspaceRoot: string, searchPath?: string): SearchScope {
   const normalizedSearchPath = searchPath?.trim();
   if (!normalizedSearchPath || normalizedSearchPath === '.') {
-    return { includePaths: ['.'] };
+    return { kind: 'workspace', includePaths: ['.'] };
   }
 
   try {
-    const resolvedSearchPath = assertWithinWorkspace(workspaceRoot, normalizedSearchPath);
-    const stats = statSync(resolvedSearchPath);
-    if (stats.isDirectory() || stats.isFile()) {
-      return { includePaths: [normalizedSearchPath] };
+    const absolutePath = assertWithinWorkspace(workspaceRoot, normalizedSearchPath);
+    const stats = statSync(absolutePath);
+    const relativePath = relative(workspaceRoot, absolutePath).replaceAll('\\', '/');
+
+    if (stats.isFile()) {
+      return { kind: 'file', includePaths: [normalizedSearchPath], absolutePath, relativePath };
+    }
+
+    if (stats.isDirectory()) {
+      const ignored = relativePath.length > 0 && isExcludedByNodeRules(workspaceRoot, `${relativePath}/_`);
+      return {
+        kind: 'directory',
+        includePaths: [normalizedSearchPath],
+        absolutePath,
+        relativePath,
+        ...(ignored
+          ? {
+              noMatchHint: `searchPath "${normalizedSearchPath}" lies under a path the search ignores (${EXCLUDED_DESCRIPTION}), which can be why nothing matched.`
+            }
+          : {})
+      };
     }
   } catch {
     // Not found, or outside the workspace: reported below instead of failing the search.
   }
 
   return {
+    kind: 'workspace',
     includePaths: ['.'],
     notice: `searchPath "${normalizedSearchPath}" is not a file or directory inside the workspace, so the whole workspace was searched.`
   };
+}
+
+function excludedFileNotice(scope: SearchScope): string {
+  return `searchPath "${scope.relativePath}" is a file the search ignores (${EXCLUDED_DESCRIPTION}), so nothing was searched.`;
 }
 
 function loadGitignoreExcludePatterns(workspaceRoot: string): string[] {
@@ -254,6 +306,24 @@ export function looksLikeRegex(query: string): boolean {
   return REGEX_SYNTAX.test(query);
 }
 
+// Read as a regex, literal text such as `isReady || isLoaded` (an empty alternative) or
+// `a*` matches the empty string, hence every line of every file. The automatic retry
+// must not turn a literal miss into that. Testing the pattern against '' with a
+// JavaScript RegExp is safe (no input to backtrack over) and agrees with ripgrep on
+// everything both can compile; for Rust-only syntax, empty alternatives and groups are
+// checked by hand.
+function regexMatchesEmptyString(query: string): boolean {
+  for (const flags of ['u', '']) {
+    try {
+      return new RegExp(query, flags).test('');
+    } catch {
+      // Not JavaScript syntax with these flags.
+    }
+  }
+
+  return /^\||\|\||\|$|\(\)|\(\||\|\)/.test(query);
+}
+
 /** The query cannot be run as asked (an invalid regex): a caller error, not an engine failure. */
 export class TextSearchQueryError extends Error {
   override name = 'TextSearchQueryError';
@@ -312,17 +382,31 @@ function searchWithNodeFallback(
     });
   }
 
+  if (scope.kind === 'file' && scope.relativePath && isExcludedByNodeRules(workspaceRoot, scope.relativePath)) {
+    return buildResult(query, 'node-fallback', 'literal', [], {
+      engineFallbackReason: fallbackReason,
+      notice: excludedFileNotice(scope)
+    });
+  }
+
   const files = collectFiles(workspaceRoot, scope.includePaths);
   const matches: TextMatch[] = [];
+  const unreadable: string[] = [];
 
   for (const filePath of files) {
     if (matches.length >= maxResults) {
       break;
     }
 
-    const content = readFileSync(filePath, 'utf8');
-    const lines = content.split(/\r?\n/);
+    let content: string;
+    try {
+      content = readFileSync(filePath, 'utf8');
+    } catch {
+      unreadable.push(relative(workspaceRoot, filePath).replaceAll('\\', '/'));
+      continue;
+    }
 
+    const lines = content.split(/\r?\n/);
     for (let index = 0; index < lines.length && matches.length < maxResults; index += 1) {
       const lineContent = lines[index] ?? '';
       const columnIndex = lineContent.indexOf(query);
@@ -339,6 +423,10 @@ function searchWithNodeFallback(
     }
   }
 
+  const unreadableNotice =
+    unreadable.length > 0
+      ? `${unreadable.length} file(s) could not be read, so some matches may be missing (first: ${unreadable[0]}).`
+      : undefined;
   const regexNotice =
     matches.length === 0 && looksLikeRegex(query) && requestedRegex !== false
       ? 'No literal match. The query uses regex syntax, but the fallback engine matches literal text only, so it was not run as a regex (see engineFallbackReason).'
@@ -346,7 +434,7 @@ function searchWithNodeFallback(
 
   return buildResult(query, 'node-fallback', 'literal', matches, {
     engineFallbackReason: fallbackReason,
-    notice: joinNotices(scope.notice, regexNotice)
+    notice: joinNotices(scope.notice, unreadableNotice, regexNotice, matches.length === 0 ? scope.noMatchHint : undefined)
   });
 }
 
@@ -370,32 +458,122 @@ function describeRipgrepFailure(result: { status: number | null; stderr: string;
 
 type RipgrepOutcome =
   | { kind: 'matches'; matches: TextMatch[]; partialFailure?: string }
-  | { kind: 'no-match' }
+  | { kind: 'no-match'; partialFailure?: string }
   | { kind: 'invalid-regex'; message: string }
   | { kind: 'unavailable'; reason: string };
 
-// ripgrep reports a pattern it cannot compile as "regex parse error:", followed by the
-// pattern (wrapped in its own group) and a caret, then "error: <what is wrong>".
-function describeRegexParseError(stderr: string): string | undefined {
-  if (!stderr.includes('regex parse error')) {
+/** One spawn timeout for the whole search, however many ripgrep runs it takes. */
+interface SearchBudget {
+  totalMs: number;
+  deadline: number;
+}
+
+function timeoutReason(budget: SearchBudget): string {
+  return `ripgrep timed out after ${budget.totalMs}ms. Increase CODE_INTEL_SPAWN_TIMEOUT (milliseconds) for large workspaces.`;
+}
+
+function nonEmptyLines(text: string): string[] {
+  return text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+}
+
+// "rg: <path>: <reason> (os error N)": a path ripgrep could not read, the rest of the
+// search being done. The reason is localised by the operating system; the suffix is not.
+function isPathErrorLine(line: string): boolean {
+  return /\(os error \d+\)$/.test(line);
+}
+
+// ripgrep reports a pattern it cannot compile either as "regex parse error:" followed by
+// the pattern, a caret and "error: <what is wrong>", or as a single line such as
+// 'the literal "\n" is not allowed in a regex' or "compiled regex exceeds size limit".
+function describeRegexError(stderr: string): string {
+  const lines = nonEmptyLines(stderr);
+  if (stderr.includes('regex parse error')) {
+    const errorLine = lines.find((line) => line.startsWith('error:'));
+    if (errorLine) {
+      return errorLine.slice('error:'.length).trim();
+    }
+  }
+
+  return (lines[0] ?? 'ripgrep rejected the pattern').replace(/^rg:\s*/, '');
+}
+
+function parseRipgrepOutput(
+  workspaceRoot: string,
+  stdout: string,
+  maxResults: number
+): { matches: TextMatch[]; unparsedNotice?: string } {
+  const matches: TextMatch[] = [];
+  const unparsed: string[] = [];
+
+  for (const line of nonEmptyLines(stdout)) {
+    const match = parseRipgrepLine(workspaceRoot, line);
+    if (match) {
+      matches.push(match);
+    } else {
+      unparsed.push(line);
+    }
+  }
+
+  // A file ripgrep treats as binary (a NUL byte) prints "<path>: binary file matches (...)"
+  // instead of match lines: say so rather than return a bare [].
+  const unparsedNotice =
+    unparsed.length > 0
+      ? `ripgrep reported ${unparsed.length} line(s) that are not match lines, such as: ${unparsed[0]?.replaceAll('\0', '')}`
+      : undefined;
+
+  return { matches: matches.slice(0, maxResults), ...(unparsedNotice ? { unparsedNotice } : {}) };
+}
+
+function isBufferOverflowError(error: unknown): boolean {
+  return error instanceof Error && ((error as NodeJS.ErrnoException).code === 'ENOBUFS' || error.message.includes('ENOBUFS'));
+}
+
+function ripgrepFilterArgs(workspaceRoot: string): string[] {
+  const args = DEFAULT_EXCLUDE_GLOBS.flatMap((glob) => ['--glob', `!${glob}`]);
+  const gitignorePath = resolve(workspaceRoot, '.gitignore');
+  if (existsSync(gitignorePath) && statSync(gitignorePath).isFile()) {
+    args.push('--ignore-file', gitignorePath);
+  }
+  return args;
+}
+
+function samePath(left: string, right: string): boolean {
+  const normalize = (value: string) => {
+    const resolved = resolve(value);
+    return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+  };
+  return normalize(left) === normalize(right);
+}
+
+// ripgrep searches a file named on its command line even when .gitignore or a --glob
+// exclude would skip it during a walk: `searchPath: ".env"` would read the .env file.
+// Listing the file's own directory, one level deep and with the same filters, tells
+// whether a walk would reach it.
+function isFileIgnoredByRipgrep(workspaceRoot: string, scope: SearchScope, budget: SearchBudget): boolean | undefined {
+  if (!scope.absolutePath) {
     return undefined;
   }
 
-  const errorLine = stderr
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .find((line) => line.startsWith('error:'));
-  return errorLine ? errorLine.slice('error:'.length).trim() : stderr.trim();
-}
+  const remaining = budget.deadline - Date.now();
+  if (remaining <= 0) {
+    return undefined;
+  }
 
-function parseRipgrepOutput(workspaceRoot: string, stdout: string, maxResults: number): TextMatch[] {
-  return stdout
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean)
-    .map((line) => parseRipgrepLine(workspaceRoot, line))
-    .filter((value): value is TextMatch => Boolean(value))
-    .slice(0, maxResults);
+  const result = ripgrepRunner(
+    resolveBundledRipgrepPath() ?? 'rg',
+    ['--files', '--max-depth', '1', ...ripgrepFilterArgs(workspaceRoot), '--', dirname(scope.absolutePath)],
+    { cwd: workspaceRoot, encoding: 'utf8', timeout: remaining, maxBuffer: parseSpawnMaxBufferFromEnv() }
+  );
+
+  if (result.status !== 0 && result.status !== 1) {
+    return undefined;
+  }
+
+  const wanted = scope.absolutePath;
+  return !nonEmptyLines(result.stdout).some((line) => samePath(resolve(workspaceRoot, line), wanted));
 }
 
 function runRipgrep(
@@ -403,51 +581,50 @@ function runRipgrep(
   query: string,
   scope: SearchScope,
   mode: SearchMode,
-  maxResults: number
+  maxResults: number,
+  budget: SearchBudget
 ): RipgrepOutcome {
-  const gitignorePath = resolve(workspaceRoot, '.gitignore');
-  const hasGitignore = existsSync(gitignorePath) && statSync(gitignorePath).isFile();
+  const remaining = budget.deadline - Date.now();
+  if (remaining <= 0) {
+    return { kind: 'unavailable', reason: timeoutReason(budget) };
+  }
+
   const args = [
     // ripgrep leaves the file name out when it searches a single file (a file searchPath),
     // and parseRipgrepLine needs it: every line would be dropped and the search look empty.
     '--with-filename',
+    '--null',
     '--line-number',
     '--column',
     '--no-heading',
     '--color',
     'never',
     ...(mode === 'literal' ? ['--fixed-strings'] : []),
-    '--glob',
-    '!**/.git/**',
-    '--glob',
-    '!**/node_modules/**',
-    '--glob',
-    '!**/dist/**',
-    '--glob',
-    '!**/coverage/**',
-    '--glob',
-    '!**/.next/**'
+    ...ripgrepFilterArgs(workspaceRoot)
   ];
-
-  if (hasGitignore) {
-    args.push('--ignore-file', gitignorePath);
-  }
 
   // '-e' makes the caller-controlled query a pattern operand even when it starts with
   // '-' (otherwise ripgrep would parse e.g. '--pre=./evil.sh' as a flag and execute it),
   // and '--' terminates option parsing before the search paths. ripgrep's regex engine
-  // runs in linear time, so a caller's regex cannot stall the server.
+  // does not backtrack, so a caller's regex cannot run away; the search still blocks
+  // for as long as ripgrep runs, which the shared budget bounds.
   args.push('-e', query, '--', ...scope.includePaths.map((includePath) => resolve(workspaceRoot, includePath)));
 
+  const maxBuffer = parseSpawnMaxBufferFromEnv();
   const result = ripgrepRunner(resolveBundledRipgrepPath() ?? 'rg', args, {
     cwd: workspaceRoot,
     encoding: 'utf8',
-    timeout: parseSpawnTimeoutFromEnv(),
-    maxBuffer: parseSpawnMaxBufferFromEnv()
+    timeout: remaining,
+    maxBuffer
   });
 
   if (result.status === 0) {
-    return { kind: 'matches', matches: parseRipgrepOutput(workspaceRoot, result.stdout, maxResults) };
+    const parsed = parseRipgrepOutput(workspaceRoot, result.stdout, maxResults);
+    return {
+      kind: 'matches',
+      matches: parsed.matches,
+      ...(parsed.unparsedNotice ? { partialFailure: parsed.unparsedNotice } : {})
+    };
   }
 
   if (result.status === 1) {
@@ -455,32 +632,48 @@ function runRipgrep(
   }
 
   if (result.status === 2) {
-    const regexError = mode === 'regex' ? describeRegexParseError(result.stderr) : undefined;
-    if (regexError) {
-      return { kind: 'invalid-regex', message: regexError };
+    const parsed = parseRipgrepOutput(workspaceRoot, result.stdout, maxResults);
+    const errorLines = nonEmptyLines(result.stderr);
+    const pathErrorsOnly = errorLines.length > 0 && errorLines.every(isPathErrorLine);
+
+    if (mode === 'regex' && !pathErrorsOnly && parsed.matches.length === 0) {
+      return { kind: 'invalid-regex', message: describeRegexError(result.stderr) };
     }
 
     // Status 2 also means "some paths could not be read" while the rest was searched:
-    // keep what was found rather than discarding it for the slower fallback engine.
-    const matches = parseRipgrepOutput(workspaceRoot, result.stdout, maxResults);
-    if (matches.length > 0) {
-      const firstError = result.stderr.split(/\r?\n/).find((line) => line.trim().length > 0)?.trim();
+    // keep that answer, matches or not, rather than discarding it for the fallback engine.
+    if (parsed.matches.length > 0 || pathErrorsOnly) {
+      const partialFailure = joinNotices(
+        `ripgrep could not read every path, so some matches may be missing: ${errorLines[0] ?? 'no detail given'}.`,
+        parsed.unparsedNotice
+      );
+      return parsed.matches.length > 0
+        ? { kind: 'matches', matches: parsed.matches, partialFailure }
+        : { kind: 'no-match', partialFailure };
+    }
+  }
+
+  if (isBufferOverflowError(result.error)) {
+    // spawnSync stops ripgrep once its output exceeds maxBuffer but hands back what was
+    // read. The last line may be cut off; every complete line before it is a real match.
+    const complete = result.stdout.slice(0, result.stdout.lastIndexOf('\n') + 1);
+    const parsed = parseRipgrepOutput(workspaceRoot, complete, maxResults);
+    const truncation = `ripgrep printed more than CODE_INTEL_SPAWN_MAX_BUFFER (${maxBuffer} bytes) allows and was stopped, so only the matches printed before that are listed.`;
+    if (parsed.matches.length > 0) {
       return {
         kind: 'matches',
-        matches,
-        partialFailure: `ripgrep could not read every path, so some matches may be missing${firstError ? `: ${firstError}` : '.'}`
+        matches: parsed.matches,
+        ...(parsed.matches.length < maxResults ? { partialFailure: truncation } : {})
       };
     }
+    return { kind: 'no-match', partialFailure: truncation };
   }
 
   if (result.error && isSpawnTimeoutError(result.error)) {
     // A cold-cache first search on a large repository can exceed the spawn timeout;
     // degrade to the node engine (with the reason) instead of failing the request,
     // the same way searchStruct reports an ast-grep timeout.
-    return {
-      kind: 'unavailable',
-      reason: `ripgrep timed out after ${parseSpawnTimeoutFromEnv()}ms. Increase CODE_INTEL_SPAWN_TIMEOUT (milliseconds) for large workspaces.`
-    };
+    return { kind: 'unavailable', reason: timeoutReason(budget) };
   }
 
   if (result.error && !isCommandUnavailableError(result.error)) {
@@ -502,8 +695,15 @@ export function searchTextWithRipgrep(
 ): TextSearchResult {
   const safeWorkspaceRoot = assertWithinWorkspace(workspaceRoot, '.');
   const scope = resolveSearchScope(safeWorkspaceRoot, searchPath);
+  const totalMs = parseSpawnTimeoutFromEnv();
+  const budget: SearchBudget = { totalMs, deadline: Date.now() + totalMs };
   const firstMode: SearchMode = options.regex === true ? 'regex' : 'literal';
-  const first = runRipgrep(safeWorkspaceRoot, query, scope, firstMode, maxResults);
+
+  if (scope.kind === 'file' && isFileIgnoredByRipgrep(safeWorkspaceRoot, scope, budget) === true) {
+    return buildResult(query, 'ripgrep', firstMode, [], { notice: excludedFileNotice(scope) });
+  }
+
+  const first = runRipgrep(safeWorkspaceRoot, query, scope, firstMode, maxResults, budget);
 
   if (first.kind === 'unavailable') {
     return searchWithNodeFallback(safeWorkspaceRoot, query, maxResults, scope, options.regex, first.reason);
@@ -515,24 +715,34 @@ export function searchTextWithRipgrep(
 
   if (first.kind === 'matches') {
     return buildResult(query, 'ripgrep', firstMode, first.matches, {
-      notice: joinNotices(scope.notice, first.partialFailure)
+      notice: joinNotices(scope.notice, first.partialFailure, first.matches.length === 0 ? scope.noMatchHint : undefined)
     });
   }
 
+  const withNoMatchContext = (...notices: Array<string | undefined>) =>
+    joinNotices(scope.notice, first.partialFailure, ...notices, scope.noMatchHint);
+
   if (firstMode === 'regex' || !looksLikeRegex(query)) {
-    return buildResult(query, 'ripgrep', firstMode, [], { notice: scope.notice });
+    return buildResult(query, 'ripgrep', firstMode, [], { notice: withNoMatchContext() });
   }
 
   if (options.regex === false) {
     return buildResult(query, 'ripgrep', 'literal', [], {
-      notice: joinNotices(
-        scope.notice,
+      notice: withNoMatchContext(
         'No literal match. The query uses regex syntax: set options.regex to true (or omit it) to run it as a regular expression.'
       )
     });
   }
 
-  const retry = runRipgrep(safeWorkspaceRoot, query, scope, 'regex', maxResults);
+  if (regexMatchesEmptyString(query)) {
+    return buildResult(query, 'ripgrep', 'literal', [], {
+      notice: withNoMatchContext(
+        'No literal match. Read as a regex, the query would also match the empty string, and so every line (an empty alternative as in `a||b`, or nothing but optional parts), so it was not run as one. Set options.regex to true to run it anyway.'
+      )
+    });
+  }
+
+  const retry = runRipgrep(safeWorkspaceRoot, query, scope, 'regex', maxResults, budget);
 
   if (retry.kind === 'matches') {
     return buildResult(query, 'ripgrep', 'regex', retry.matches, {
@@ -542,18 +752,17 @@ export function searchTextWithRipgrep(
 
   if (retry.kind === 'no-match') {
     return buildResult(query, 'ripgrep', 'regex', [], {
-      notice: joinNotices(scope.notice, 'No match, neither as literal text nor as a ripgrep regex.')
+      notice: withNoMatchContext('No match, neither as literal text nor as a ripgrep regex.', retry.partialFailure)
     });
   }
 
   if (retry.kind === 'invalid-regex') {
     return buildResult(query, 'ripgrep', 'literal', [], {
-      notice: joinNotices(scope.notice, `No literal match, and the query is not a valid ripgrep regex either: ${retry.message}.`)
+      notice: withNoMatchContext(`No literal match, and the query is not a valid ripgrep regex either: ${retry.message}.`)
     });
   }
 
   return buildResult(query, 'ripgrep', 'literal', [], {
-    engineFallbackReason: retry.reason,
-    notice: joinNotices(scope.notice, 'No literal match, and the regex retry could not run (see engineFallbackReason).')
+    notice: withNoMatchContext(`No literal match, and the regex retry could not run: ${retry.reason}`)
   });
 }

@@ -136,8 +136,18 @@ function createTextPayload(request: ToolRequest): ToolResponse {
     ? searchPathOption.trim()
     : undefined;
 
+  // A string "false" would otherwise be ignored and give the automatic mode, regex
+  // matches included: the opposite of what the caller asked for.
   const regexOption = request.options?.regex;
-  const regex = typeof regexOption === 'boolean' ? regexOption : undefined;
+  if (regexOption !== undefined && typeof regexOption !== 'boolean') {
+    return {
+      ok: false,
+      tool: 'searchText',
+      data: { query: request.query, engine: 'ripgrep', mode: 'literal', matches: [] },
+      error: `options.regex must be a boolean (true or false), got ${JSON.stringify(regexOption)}`
+    };
+  }
+  const regex = regexOption;
 
   let result: TextSearchResult;
   try {

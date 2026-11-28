@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   resetBundledRipgrepPathCacheForTests,
   resetRipgrepRunnerForTests,
@@ -68,7 +68,9 @@ describe('search-text-service', () => {
 
     searchTextWithRipgrep('E:/workspace', 'buildGreeting');
 
-    expect(receivedTimeout).toBe(7777);
+    // The search passes what is left of one shared budget, so up to a few ms less.
+    expect(receivedTimeout).toBeLessThanOrEqual(7777);
+    expect(receivedTimeout).toBeGreaterThan(7000);
     expect(receivedMaxBuffer).toBe(123456);
     delete process.env.CODE_INTEL_SPAWN_TIMEOUT;
     delete process.env.CODE_INTEL_SPAWN_MAX_BUFFER;
@@ -433,5 +435,184 @@ describe('search-text-service', () => {
       expect(result.matches).toEqual([]);
       expect(result.notice).toContain('matches literal text only');
     });
+  });
+});
+
+describe('search-text-service: review of the literal-then-regex change', () => {
+  afterEach(() => {
+    resetRipgrepRunnerForTests();
+    vi.restoreAllMocks();
+    delete process.env.CODE_INTEL_SPAWN_TIMEOUT;
+    delete process.env.CODE_INTEL_SPAWN_MAX_BUFFER;
+  });
+
+  function createIgnoreFixture(): string {
+    const root = mkdtempSync(join(tmpdir(), 'dev-intel-text-search-ignore-'));
+    mkdirSync(join(root, 'src'), { recursive: true });
+    mkdirSync(join(root, 'dist'), { recursive: true });
+    writeFileSync(join(root, '.gitignore'), '.env\n', 'utf8');
+    writeFileSync(join(root, '.env'), 'SECRET=patchProfile\n', 'utf8');
+    writeFileSync(join(root, 'dist', 'a.js'), 'patchProfile();\n', 'utf8');
+    writeFileSync(join(root, 'src', 'keep.ts'), 'patchProfile();\nconst isReady = true;\n', 'utf8');
+    writeFileSync(join(root, 'README.md'), 'Call patchProfile first.\n', 'utf8');
+    return root;
+  }
+
+  const enobufs = () => Object.assign(new Error('spawnSync rg ENOBUFS'), { code: 'ENOBUFS' });
+
+  it('keeps the complete lines of an output that overflowed the buffer, instead of failing', () => {
+    setRipgrepRunnerForTests(() => ({
+      status: null,
+      stdout: 'src/a.ts\u00001:1:one\nsrc/b.ts\u00002:3:two\nsrc/c.ts\u00003:',
+      stderr: '',
+      error: enobufs()
+    }));
+
+    const result = searchTextWithRipgrep(createWorkspaceFixture(), 'one', 200, undefined, { regex: true });
+
+    expect(result.matches.map((match) => match.filePath)).toEqual(['src/a.ts', 'src/b.ts']);
+    expect(result.notice).toContain('CODE_INTEL_SPAWN_MAX_BUFFER');
+  });
+
+  it('does not fail when the regex retry overflows the buffer (real ripgrep)', () => {
+    process.env.CODE_INTEL_SPAWN_MAX_BUFFER = '512';
+    const workspaceRoot = createIgnoreFixture();
+    writeFileSync(join(workspaceRoot, 'src', 'many.ts'), 'alpha beta gamma\n'.repeat(200), 'utf8');
+
+    // maxResults above what fits in the buffer, so the truncation actually loses matches.
+    const result = searchTextWithRipgrep(workspaceRoot, '\\w+ beta', 1000);
+
+    expect(result.mode).toBe('regex');
+    expect(result.matches.length).toBeGreaterThan(0);
+    expect(result.notice).toContain('CODE_INTEL_SPAWN_MAX_BUFFER');
+  });
+
+  it.each([
+    ['a literal newline escape', 'foo\\nbar', 'not allowed in a regex'],
+    ['an unclosed group', 'foo(', 'unclosed group']
+  ])('rejects a regex ripgrep cannot compile (%s) as an error, with regex: true', (_label, query, message) => {
+    const run = () => searchTextWithRipgrep(createWorkspaceFixture(), query, 200, undefined, { regex: true });
+
+    expect(run).toThrow(TextSearchQueryError);
+    expect(run).toThrow(message);
+  });
+
+  it.each([['isReady || isLoaded'], ['|leading'], ['a*']])(
+    'does not retry %s as a regex: it would match every line',
+    (query) => {
+      const result = searchTextWithRipgrep(createIgnoreFixture(), query);
+
+      expect(result.mode).toBe('literal');
+      expect(result.matches).toEqual([]);
+      expect(result.notice).toContain('match the empty string');
+    }
+  );
+
+  it('still runs such a query as a regex when the caller asks for it', () => {
+    const result = searchTextWithRipgrep(createIgnoreFixture(), 'isReady || isLoaded', 200, undefined, { regex: true });
+
+    expect(result.mode).toBe('regex');
+    expect(result.matches.length).toBeGreaterThan(0);
+  });
+
+  it('treats exit 2 without matches and with only path errors as "no match, some paths unread", and still retries', () => {
+    const calls: string[][] = [];
+    setRipgrepRunnerForTests((_command, args) => {
+      calls.push([...args]);
+      if (args.includes('--fixed-strings')) {
+        return { status: 2, stdout: '', stderr: 'rg: src/locked.ts: Access is denied. (os error 5)\n' };
+      }
+      return { status: 0, stdout: 'src/file.ts\u00001:17:buildGreeting', stderr: '' };
+    });
+
+    const result = searchTextWithRipgrep(createWorkspaceFixture(), 'buildGreeting|other');
+
+    expect(calls).toHaveLength(2);
+    expect(result.engine).toBe('ripgrep');
+    expect(result.mode).toBe('regex');
+    expect(result.matches.map((match) => match.filePath)).toEqual(['src/file.ts']);
+  });
+
+  it('reports exit 2 with only path errors under regex: true as a search that ran, not as a missing engine', () => {
+    setRipgrepRunnerForTests(() => ({
+      status: 2,
+      stdout: '',
+      stderr: 'rg: src/locked.ts: Access is denied. (os error 5)\n'
+    }));
+
+    const result = searchTextWithRipgrep(createWorkspaceFixture(), 'build\\w+', 200, undefined, { regex: true });
+
+    expect(result.engine).toBe('ripgrep');
+    expect(result.mode).toBe('regex');
+    expect(result.matches).toEqual([]);
+    expect(result.notice).toContain('could not read every path');
+    expect(result.notice).not.toContain('Nothing was searched');
+  });
+
+  it.each([['.env'], ['dist/a.js']])('does not search %s, a file the search ignores, and says so', (searchPath) => {
+    const result = searchTextWithRipgrep(createIgnoreFixture(), 'patchProfile', 200, searchPath);
+
+    expect(result.matches).toEqual([]);
+    expect(result.notice).toContain('is a file the search ignores');
+  });
+
+  it('searches a file of any type named as searchPath (ripgrep and the node fallback alike)', () => {
+    const workspaceRoot = createIgnoreFixture();
+
+    const withRipgrep = searchTextWithRipgrep(workspaceRoot, 'patchProfile', 200, 'README.md');
+    expect(withRipgrep.matches.map((match) => match.filePath)).toEqual(['README.md']);
+
+    setRipgrepRunnerForTests(() => ({ status: null, stdout: '', stderr: '', error: new Error('spawn rg ENOENT') }));
+    const withFallback = searchTextWithRipgrep(workspaceRoot, 'patchProfile', 200, 'README.md');
+    expect(withFallback.engine).toBe('node-fallback');
+    expect(withFallback.matches.map((match) => match.filePath)).toEqual(['README.md']);
+
+    const ignoredWithFallback = searchTextWithRipgrep(workspaceRoot, 'patchProfile', 200, '.env');
+    expect(ignoredWithFallback.matches).toEqual([]);
+    expect(ignoredWithFallback.notice).toContain('is a file the search ignores');
+  });
+
+  it('says why a directory under an ignored path matched nothing', () => {
+    const result = searchTextWithRipgrep(createIgnoreFixture(), 'patchProfile', 200, 'dist');
+
+    expect(result.matches).toEqual([]);
+    expect(result.notice).toContain('lies under a path the search ignores');
+  });
+
+  it('says so when ripgrep prints lines that are not matches (a binary file)', () => {
+    const workspaceRoot = createIgnoreFixture();
+    writeFileSync(join(workspaceRoot, 'src', 'blob.ts'), 'bin\u0000ary patchProfile\n', 'utf8');
+
+    const result = searchTextWithRipgrep(workspaceRoot, 'patchProfile', 200, 'src/blob.ts');
+
+    expect(result.matches).toEqual([]);
+    expect(result.notice).toContain('binary file matches');
+  });
+
+  it('reads the file name up to the NUL separator, so a ":" in it is kept', () => {
+    setRipgrepRunnerForTests(() => ({ status: 0, stdout: 'src/a:b.ts\u00004:2:const x = 1;', stderr: '' }));
+
+    const result = searchTextWithRipgrep(createWorkspaceFixture(), 'const');
+
+    expect(result.matches).toEqual([{ filePath: 'src/a:b.ts', line: 4, column: 2, snippet: 'const x = 1;' }]);
+  });
+
+  it('shares one spawn timeout between the literal search and the regex retry', () => {
+    process.env.CODE_INTEL_SPAWN_TIMEOUT = '1000';
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const timeouts: number[] = [];
+    setRipgrepRunnerForTests((_command, _args, options) => {
+      timeouts.push(options.timeout);
+      now += 1500;
+      return { status: 1, stdout: '', stderr: '' };
+    });
+
+    const result = searchTextWithRipgrep(createWorkspaceFixture(), 'a|b');
+
+    expect(timeouts).toEqual([1000]);
+    expect(result.matches).toEqual([]);
+    expect(result.engineFallbackReason).toBeUndefined();
+    expect(result.notice).toContain('regex retry could not run: ripgrep timed out after 1000ms');
   });
 });

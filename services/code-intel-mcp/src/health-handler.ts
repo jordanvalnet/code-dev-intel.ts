@@ -254,7 +254,7 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
           required: false,
           default: '.',
           description:
-            'Optional workspace-relative directory or file to search, e.g. src. A path that does not exist searches the whole workspace, and `notice` says so.'
+            'Optional workspace-relative directory or file to search, e.g. src. A path that does not exist searches the whole workspace, and a file the search ignores (.gitignore, node_modules, dist…) is not searched; `notice` says so in both cases.'
         },
         regex: {
           type: 'boolean',
