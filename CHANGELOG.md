@@ -4,6 +4,10 @@ All notable changes to this package are documented in this file.
 
 ## [Unreleased]
 
+## 0.7.0 - 2026-11-28
+
+`searchText` no longer answers "no match" without saying why. A query is matched as literal text first, and is run as a ripgrep regex when that finds nothing and it uses regex syntax. The new `options.regex` forces either mode, and every result now carries `mode` and, when it matters, a `notice`. Several other paths that returned an empty or truncated result without a word are fixed. Literal queries that matched before return exactly what they did.
+
 ### Fixed
 
 - **`searchText` no longer answers "no match" to a regex query without saying why.** The tool was described as a "text/regex search", but it always matched the query as literal text. A query such as `foo|bar`, `\bfoo\b` or `foo\(` therefore returned no matches, with no error and no hint, even where `foo` existed. That is indistinguishable from "this code does not exist". Now the query is matched literally first. When that finds nothing and the query uses regex syntax, it is run again as a ripgrep (Rust) regex, and the result says so. A literal hit always wins, so `foo(` still finds `foo(`. A query that, read as a regex, would match every line (`isReady || isLoaded`, with its empty alternative) is not retried.
