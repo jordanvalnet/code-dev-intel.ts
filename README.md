@@ -50,7 +50,7 @@ Semantic (type-aware — no native grep/read equivalent):
 Search & analysis:
 
 - `searchStruct` — AST-shaped structural search (`ast-grep`)
-- `searchText` — plain text / regex search (`ripgrep`)
+- `searchText` — text search (`ripgrep`): literal first, regex when the literal search finds nothing
 - `findDuplicates` — copy-paste / clone detection
 
 ### Protocols
@@ -310,6 +310,23 @@ Example:
 ### `searchText`
 
 Use for literal strings, comments, log messages, config keys, or partial identifiers.
+
+How the query is matched, set by `options.regex`:
+
+| `options.regex` | Behaviour |
+| --- | --- |
+| omitted (default) | Literal text first. When that finds nothing and the query uses regex syntax (`\ \| ^ $ * + ? ( ) [ ] { }`), the query is run again as a ripgrep (Rust) regex. A literal hit always wins, so `foo(` still finds `foo(`. |
+| `true` | Regex only. An invalid regex is an error (`isError` over MCP, `ok: false` over HTTP), never an empty result. |
+| `false` | Literal only. A regex-looking query with no match gets a `notice` pointing to the option. |
+
+The result always says what was done. `mode` is `'literal'` or `'regex'`. `notice` is there whenever something changes how to read the matches, or their absence:
+
+- the query was run as a regex after no literal match, or matched neither way, or is not a valid regex;
+- `searchPath` does not exist, so the whole workspace was searched;
+- ripgrep could not read every path, so the matches it did find are kept but some may be missing;
+- the node fallback engine, which matches literal text only, could not run a regex.
+
+`options.searchPath` takes a workspace-relative directory or file.
 
 The ripgrep binary is bundled via `@vscode/ripgrep`, so the tool works out of the box on Windows, macOS, and Linux without `rg` on the PATH. Override with `CODE_INTEL_RIPGREP_PATH` if needed.
 

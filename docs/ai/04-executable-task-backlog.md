@@ -197,6 +197,15 @@ Owner: tooling-agent
 - Extend the no-local-path test from the report to the pull request description and the memory entry.
 Status: done (2026-11-22)
 
+### T-028 `searchText` must never answer "no match" without saying why
+Owner: tooling-agent
+- `searchText` is described as a "text/regex search", yet it always runs ripgrep with `--fixed-strings`. A query written as a regex (`a|b`, `\bfoo\b`, `foo\(`) therefore returns `matches: []` with no error and no hint, which a caller reads as "this code does not exist".
+- Match the query literally first, then run it as a ripgrep regex when the literal search finds nothing and the query uses regex syntax. Add `options.regex` to force either mode; with `true`, an invalid regex is an error, not an empty result.
+- Every result carries `mode`, plus a `notice` whenever something changes how to read the matches or their absence: regex retry, invalid regex, a `searchPath` that does not exist, paths ripgrep could not read, or the node fallback engine, which cannot run a regex.
+- While there: keep ripgrep's matches when it exits 2 because some paths were unreadable, instead of discarding them for the node fallback; and accept a file as `searchPath`, as the description says.
+- Make the tool description, the MCP `initialize` instructions and both READMEs say all of this.
+Status: done (2026-11-28)
+
 ## Agent execution card (for each task)
 
 - Read: context + architecture + memory protocol.

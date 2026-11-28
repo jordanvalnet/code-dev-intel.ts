@@ -255,6 +255,21 @@ Content-Type: application/json
 }
 ```
 
+Regex search, which an invalid pattern turns into an error rather than an empty result:
+
+```http
+POST /tools/searchText
+Content-Type: application/json
+
+{
+	"workspaceRoot": "/absolute/path/to/project",
+	"query": "patchProfile|updateProfile",
+	"options": {
+		"regex": true
+	}
+}
+```
+
 ## Self-test
 
 ```bash
@@ -344,8 +359,8 @@ Content-Type: application/json
 
 ## Notes
 
-- `searchText` uses `ripgrep` when available and falls back to a Node implementation.
-- `searchText` supports `options.searchPath` (default: `.`).
+- `searchText` uses `ripgrep` when available and falls back to a Node implementation, which matches literal text only.
+- `searchText` supports `options.searchPath` (a directory or a file, default: `.`) and `options.regex`. Omitted, the query is matched literally first and run as a ripgrep regex when that finds nothing and it uses regex syntax; `true` forces regex, `false` forces literal. The result's `mode` says which was used, and `notice` explains anything that changes how to read the matches or their absence.
 - `dependencyGraph` supports `options.maxDepth` (default 5), `options.includeExternal` (default false) and `options.includeAssets` (default true).
 - `dependencyGraph` and `impactedFiles` share one extractor and one resolver. Every static import form is followed (`import` / `import type`, `export … from`, `export * as ns from`, `import x = require()`, `import()` / `require()` with a string literal anywhere in the file, `import()` in a **type** position such as `type X = import('./m').Y` or `typeof import('./m')`, and JSDoc `@type {import('./m')}` in JavaScript files), and resolution is TypeScript's own from the **nearest** `tsconfig`/`jsconfig`: `paths` / `baseUrl` aliases (`@/domain/Port` is an internal edge), package `main` / `exports`, directory and index imports, declaration files, the `.mts` / `.cts` / `.mjs` / `.cjs` family, and workspace packages symlinked into `node_modules`. On a case-insensitive filesystem a mis-cased import resolves to the file's real on-disk name, so its importer still joins the graph.
 - Neither tool drops what it cannot resolve: `dependencyGraph` returns `unresolved` (up to 20 `{ from, specifier, reason }` entries) plus `unresolvedCount`, `impactedFiles` returns `unresolvedCount` plus `unresolvedSample` (up to 10), counted across the whole workspace rather than only inside the impact set. Reasons are `not-found` (nothing on disk answers a specifier that names a file — relative, absolute, alias-shaped, or `baseUrl`-shaped such as `billing/invoice` when `billing/` exists under `baseUrl`), `unsupported-file-type` (the file is there but this graph does not read that kind: `.vue`, `.svelte`, `.wasm`), `outside-workspace` (targets outside `workspaceRoot` are never followed) and `dynamic-specifier`. Packages and `node:` builtins are external, never unresolved.

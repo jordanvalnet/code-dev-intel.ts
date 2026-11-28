@@ -240,7 +240,7 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
       name: 'searchText',
       endpoint: '/tools/searchText',
       description:
-        'Repo-wide text/regex search (ripgrep), .gitignore-aware, returning file:line plus a compact snippet per match. Prefer the symbol tools above when searching for a SYMBOL (findReferences/findDefinitions/findSymbol) — they avoid false positives; use this for non-symbol text: literals, comments, config keys, TODOs.',
+        'Repo-wide text search (ripgrep), .gitignore-aware, returning file:line plus a compact snippet per match. The query is matched as LITERAL text first; when that finds nothing and the query uses regex syntax (a|b, \\bword\\b, foo\\(, .*), it is run as a ripgrep (Rust) regex instead. The result always says which: `mode` is "literal" or "regex", and `notice`, when present, explains anything that changes how to read the matches or their absence — read it before concluding that something does not exist. Set options.regex to force either mode. Prefer the symbol tools above when searching for a SYMBOL (findReferences/findDefinitions/findSymbol) — they avoid false positives; use this for non-symbol text: literals, comments, config keys, TODOs.',
       requiredRequestFields: ['workspaceRoot', 'query'],
       options: {
         maxResults: {
@@ -253,7 +253,14 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
           type: 'string',
           required: false,
           default: '.',
-          description: 'Optional relative directory/file scope, e.g. src.'
+          description:
+            'Optional workspace-relative directory or file to search, e.g. src. A path that does not exist searches the whole workspace, and `notice` says so.'
+        },
+        regex: {
+          type: 'boolean',
+          required: false,
+          description:
+            'true: run the query as a ripgrep (Rust) regex only, and an invalid regex is an error. false: match it as literal text only. Omitted: literal first, then regex when the literal search finds nothing and the query uses regex syntax.'
         }
       }
     },
