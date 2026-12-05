@@ -391,3 +391,13 @@ LOCK: none
 - Risks: none known
 - Next: Merge. No release is needed.
 - Blockers: none
+
+## [2026-12-05T05:30:49Z] security-patch | T-025
+- Status: done
+- Summary: Automated security patch. `pnpm audit` reported 1 advisory (1 low); 1 fixed, in minimatch. Only the lockfile changed: nothing a consumer installs is affected, and no release is needed.
+- Decisions: (1) `pnpm audit --fix update` re-resolved the lockfile within the declared ranges and raised the range of each affected direct dependency to the version it picked.
+- Files: docs/ai/memory/AGENT_MEMORY.md, pnpm-lock.yaml
+- Evidence: `pnpm audit` before: 1 low; after: none. Gates on linux, Node 24.22.1: `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm type-check`, `pnpm test`, `pnpm build` all exit 0.
+- Risks: none known
+- Next: Merge. No release is needed.
+- Blockers: none
