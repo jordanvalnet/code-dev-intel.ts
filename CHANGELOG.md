@@ -4,6 +4,8 @@ All notable changes to this package are documented in this file.
 
 ## [Unreleased]
 
+## 0.8.0 - 2026-12-27
+
 A symbol that is not in the file is now an answer that says what to ask instead, not an `Internal error`. The tools that take `filePath` and `symbol` accept `Class.method`. `getFileOutline` lists the members of a class and leaves imports out. Read "Changed" before upgrading: some results have a new shape.
 
 ### Fixed
