@@ -112,7 +112,7 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
       name: 'getSymbolContent',
       endpoint: '/tools/getSymbolContent',
       description:
-        'Full source of ONE symbol (function/class/type) by name — just that declaration, not the whole file. Use instead of Read when you only need a single symbol body (typically 10-50 lines vs an entire file). Supports maxLines to cap large declarations.',
+        'Full source of ONE symbol (function, class, method, type) by name — that declaration only, not the whole file. Use instead of Read when you need one symbol body. `Class.method` picks a member. When the file has no such symbol the result is `found: false`, with the closest names in the file (`similarInFile`) and the files that declare that name (`declaredElsewhere`): retry with one of them. options.maxLines caps a large declaration.',
       requiredRequestFields: ['workspaceRoot', 'filePath', 'symbol'],
       options: {
         maxLines: {
@@ -126,7 +126,7 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
       name: 'getFileOutline',
       endpoint: '/tools/getFileOutline',
       description:
-        "Structured outline of a file — every function/class/method/export with its signature and line range — WITHOUT reading the file. Use to grasp a file's shape or locate a member before a targeted read, instead of Read-ing hundreds of lines to find one symbol.",
+        "Structured outline of a file WITHOUT reading it: functions, classes, types and exports with signature and line range, and under each class its `members` (methods, accessors, properties); interfaces and object literals list their methods. Use to grasp a file's shape, or to find the name of a member before getSymbolContent, instead of Read-ing hundreds of lines. Imports are left out (`omittedImports` counts them) unless options.symbolKinds names `import`.",
       requiredRequestFields: ['workspaceRoot', 'filePath'],
       options: {
         symbolKinds: {
@@ -135,7 +135,8 @@ export function createToolsDescribePayload(): ToolsDescribeResponse {
             type: 'string'
           },
           required: false,
-          description: 'Optional list of symbol kinds to include.'
+          description:
+            'Keep only these kinds, members included: e.g. ["method"], ["class", "function"], ["import"]. Default: every kind except import.'
         },
         summaryOnly: {
           type: 'boolean',

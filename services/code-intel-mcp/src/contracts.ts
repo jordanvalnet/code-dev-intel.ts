@@ -84,6 +84,44 @@ export interface SymbolLocation {
   endColumn: number;
 }
 
+/** A name declared in the requested file that is close to the one asked for. */
+export interface SymbolSuggestion {
+  /** Qualified when it is a member (`Repo.findByCustomer`); pass it back as `symbol`. */
+  name: string;
+  kind: string;
+  line: number;
+}
+
+/** A declaration of the requested name in another file of the workspace. */
+export interface SymbolElsewhere {
+  /** Qualified with its container when it has one. */
+  name: string;
+  kind: string;
+  filePath: string;
+  line: number;
+}
+
+/**
+ * What the tools that take `filePath` and `symbol` answer when the file does not have
+ * that symbol. It is a result, not an error: the caller asked for the wrong name or the
+ * wrong file, and this says which names and which files would work.
+ */
+export interface SymbolNotFoundResult {
+  symbol: string;
+  sourceFilePath: string;
+  found: false;
+  /**
+   * `symbol-not-in-file`: nothing in the file is declared or used under that name.
+   * `definition-not-resolved`: the name is used there, but the type checker resolves it
+   * to no declaration (a member of an `any`, a dynamically built property).
+   */
+  reason: 'symbol-not-in-file' | 'definition-not-resolved';
+  /** The same thing in one sentence, with what to do next. */
+  notice: string;
+  similarInFile: SymbolSuggestion[];
+  declaredElsewhere: SymbolElsewhere[];
+}
+
 export interface SymbolQueryResult {
   symbol: string;
   sourceFilePath: string;
@@ -91,6 +129,8 @@ export interface SymbolQueryResult {
   count: number;
   /** Matches grouped by file to avoid repeating the path. Each value is a list of `"line:col"` positions (1-based), e.g. `{ "src/a.ts": ["26:5", "88:5"] }`. The column is always present, so single-line / minified files are unambiguous. */
   byFile: Record<string, string[]>;
+  /** Present when `symbol` fits several declarations of the file: says which one this answer is for. */
+  notice?: string;
 }
 
 export interface CallSite {
@@ -110,6 +150,8 @@ export interface FindCallersResult {
   symbol: string;
   sourceFilePath: string;
   callers: CallerEntry[];
+  /** Present when `symbol` fits several declarations of the file: says which one this answer is for. */
+  notice?: string;
 }
 
 export interface CalleeEntry {
@@ -122,6 +164,8 @@ export interface FindCalleesResult {
   symbol: string;
   sourceFilePath: string;
   callees: CalleeEntry[];
+  /** Present when `symbol` fits several declarations of the file: says which one this answer is for. */
+  notice?: string;
 }
 
 export interface FindSymbolMatch {
@@ -147,12 +191,20 @@ export interface FileOutlineItem {
   endLine: number;
   endColumn: number;
   signature?: string;
+  /**
+   * What the item contains, grouped by kind like `symbolsByKind`: every member of a
+   * class, every declaration of a namespace, the methods of an interface or of an object
+   * literal.
+   */
+  members?: Record<string, FileOutlineItem[]>;
 }
 
 export interface FileOutlineResult {
   filePath: string;
   appliedKinds: string[];
   symbolsByKind: Record<string, FileOutlineItem[]>;
+  /** Import bindings left out because no `symbolKinds` was given; `symbolKinds: ["import"]` lists them. */
+  omittedImports?: number;
 }
 
 export interface SymbolContentResult {
@@ -166,6 +218,8 @@ export interface SymbolContentResult {
   content: string;
   truncated: boolean;
   truncatedAtLine?: number;
+  /** Present when `symbol` fits several declarations of the file: says which one this answer is for. */
+  notice?: string;
 }
 
 export interface DependencyEdge {

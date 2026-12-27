@@ -6,6 +6,7 @@ import {
   type FindDuplicatesResult,
   type FindSymbolResult,
   type ImpactedFilesResult,
+  type SymbolNotFoundResult,
   ToolRequestBodySchema,
   type StructSearchResult,
   type TextSearchResult,
@@ -23,7 +24,8 @@ import {
   findImplementationsBySymbol,
   findReferencesBySymbol,
   getFileOutline,
-  getSymbolContent
+  getSymbolContent,
+  SymbolNotFoundError
 } from './typescript-symbol-service.ts';
 import { searchStructWithAstGrep } from './ast-grep-service.ts';
 import { searchTextWithRipgrep, TextSearchQueryError } from './search-text-service.ts';
@@ -402,6 +404,23 @@ export async function createFindDuplicatesPayload(
 }
 
 export function createToolPayload(
+  tool: ToolName,
+  request: ToolRequest
+): ReturnType<typeof dispatchToolPayload> | ToolResponse<SymbolNotFoundResult> {
+  try {
+    return dispatchToolPayload(tool, request);
+  } catch (error) {
+    // The file has no such symbol: the caller named the wrong symbol or the wrong file.
+    // That is an answer (`found: false`, with the names and files that would work), not
+    // a failure of the tool, so it must not reach the caller as an internal error.
+    if (error instanceof SymbolNotFoundError) {
+      return { ok: true, tool, data: error.result };
+    }
+    throw error;
+  }
+}
+
+function dispatchToolPayload(
   tool: ToolName,
   request: ToolRequest
 ):

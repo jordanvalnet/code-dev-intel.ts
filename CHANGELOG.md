@@ -4,6 +4,34 @@ All notable changes to this package are documented in this file.
 
 ## [Unreleased]
 
+A symbol that is not in the file is now an answer that says what to ask instead, not an `Internal error`. The tools that take `filePath` and `symbol` accept `Class.method`. `getFileOutline` lists the members of a class and leaves imports out. Read "Changed" before upgrading: some results have a new shape.
+
+### Fixed
+
+- **A symbol that is not in the file is no longer an `Internal error`.** `getSymbolContent`, `findDefinitions`, `findReferences`, `findImplementations`, `findCallers` and `findCallees` answered `Internal error: symbol not found in source file` over MCP, and `500 internal error` over HTTP, when the file had no such name. A caller read that as a broken tool and gave it up for text search, when the fix was another name or another file. The answer is now a normal result: `found: false`, a `reason`, the closest names the file declares (`similarInFile`) and the files that declare that name (`declaredElsewhere`), with a `notice` that says which of the two to use.
+- **A name is no longer matched as raw text.** When nothing in the file was declared or used under the name, the first occurrence of those characters was used instead. A partial name (`findBy` in a file that has `findByCustomer`) or a name that only appeared in a comment was therefore answered with whatever symbol sat there, under the name that was asked for. Both are now `found: false`.
+- **A name that fits several declarations of the file no longer picks one without saying so.** The same method name in two classes, or in an interface and the class that implements it, was answered for the first one in the file. The result now carries a `notice` that names the declaration it answered for and the others.
+- **A name the type checker cannot resolve is said, not answered with an empty list.** `findDefinitions` and `findReferences` on a member of an `any` returned `count: 0`, and `getSymbolContent` failed with `no definition found`. All three now answer `found: false` with `reason: "definition-not-resolved"`.
+- **`getSymbolContent` on a namespace returns the namespace.** It returned the whole file.
+- **`getFileOutline` lists the members of a class.** Its description promised "every function/class/method", but only top-level symbols were listed, so a file whose code lives in one class came back as one entry and gave no way to find a method's name. See "Added".
+- **A `filePath` that does not exist is an invalid request, not an internal error.** It is now HTTP 400 and JSON-RPC `-32602`, with `file not found: <the path as given>`. It was HTTP 500 and `-32603`, and the message printed the absolute path on the server.
+- **The MCP input schemas no longer require `workspaceRoot` when the server has one.** The README says not to pass it in tool calls, and the server never needed it, yet `tools/list` declared it required for every tool. It is now required only when the server was started without a workspace root.
+
+### Added
+
+- **Qualified names.** `symbol` accepts `Class.method`, `Class.constructor`, `namespace.fn`, `object.method` and `function.local`, which is the form `findSymbol`'s `containerName` leads to. An expression written in the file (`this.useCase.run`, `Factory.create`) works too, and an unnamed `export default class` or `function` is called `default`.
+- **`getFileOutline` `members`.** A class lists its constructor, methods, accessors and properties (parameter properties included), a namespace its declarations, an interface and an object literal their methods. Members are nested under their container, grouped by kind like `symbolsByKind`, each with a signature that is never a body. `options.symbolKinds` applies to members: `["method"]` returns each class with its methods only.
+- **`getFileOutline` kind `import`, and `omittedImports`.** Import bindings have their own kind and are left out unless `symbolKinds` names `import`. `omittedImports` says how many were left out.
+- **`notice`** on the results of the six symbol tools, present only when the name fits several declarations.
+
+### Changed
+
+- **`getFileOutline` no longer lists import bindings by default.** They were kind `alias`, mixed with re-exports, and were often most of the payload: 29 of the 52 entries of this package's own `server.ts`. They are now kind `import`, on request. `alias` keeps the re-exports. On this repository's own sources the default outline is about 25 % smaller, members included.
+- **`getFileOutline` entries are in source order** within each kind. They were in alphabetical order.
+- **A bare name that fits several declarations is answered for the outermost one**, then for the first at that depth. It used to be the first in the file at any depth, so a method could shadow a module-level function of the same name, with no way to reach the function.
+- **`getSymbolContent` on an interface member, an enum member or a property of an object literal returns that member.** It returned the enclosing interface, enum or variable.
+- **The tools that take `filePath` and `symbol` can answer `found: false`** where they used to fail. A caller that reads `content`, `byFile`, `callers` or `callees` without looking at `found` should check it first.
+
 ## 0.7.0 - 2026-11-28
 
 `searchText` no longer answers "no match" without saying why. A query is matched as literal text first, and is run as a ripgrep regex when that finds nothing and it uses regex syntax. The new `options.regex` forces either mode, and every result now carries `mode` and, when it matters, a `notice`. Several other paths that returned an empty or truncated result without a word are fixed. Literal queries that matched before return exactly what they did.

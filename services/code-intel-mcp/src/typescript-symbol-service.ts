@@ -20,8 +20,11 @@ import type {
   FindSymbolMatch,
   FindSymbolResult,
   SymbolContentResult,
+  SymbolElsewhere,
   SymbolLocation,
-  SymbolQueryResult
+  SymbolNotFoundResult,
+  SymbolQueryResult,
+  SymbolSuggestion
 } from './contracts.ts';
 
 const SUPPORTED_EXTENSIONS = new Set(['.ts', '.tsx', '.js', '.jsx', '.mts', '.cts', '.mjs', '.cjs']);
@@ -44,11 +47,6 @@ const DEFAULT_COMPILER_OPTIONS: ts.CompilerOptions = {
 type ProjectContext = {
   projectFiles: string[];
   compilerOptions: ts.CompilerOptions;
-};
-
-type CollectedOutlineItem = {
-  kind: string;
-  symbol: FileOutlineItem;
 };
 
 function collectCodeFiles(rootPath: string): string[] {
@@ -105,75 +103,236 @@ function resolveTargetFilePath(workspaceRoot: string, filePath: string): string 
   }
   const absoluteFilePath = resolve(workspaceRoot, filePath);
   if (!existsSync(absoluteFilePath)) {
-    throw new Error(`file not found: ${absoluteFilePath}`);
+    // The caller's own spelling, not the absolute path: that is what it has to correct,
+    // and a wrong path is its mistake to fix, not a failure of the server.
+    throw new HttpError(400, `file not found: ${filePath}`, 'FILE_NOT_FOUND');
   }
   return absoluteFilePath;
 }
 
-function findSymbolOffset(fileContent: string, symbol: string): number {
-  const offset = fileContent.indexOf(symbol);
-  if (offset < 0) {
-    throw new Error(`symbol not found in source file: ${symbol}`);
+type FileDeclaration = {
+  name: string;
+  /** Names of the enclosing declarations, outermost first: `['Repo']` for a method of `Repo`. */
+  containers: string[];
+  /** Same vocabulary as the outline and `findSymbol`: `class`, `method`, `const`, `import`… */
+  kind: string;
+  node: ts.Node;
+  /** Where the language service is asked about it: its name, or the `constructor` keyword. */
+  anchorOffset: number;
+  /** Declared inside a function body. */
+  local: boolean;
+  /**
+   * A property of an object literal whose value is a function (`{ stop: () => … }`) or
+   * another object literal. It answers a qualified name (`service.stop`) and feeds the
+   * suggestions, but a bare name still goes through the identifier lookup, so the key of
+   * an argument object cannot shadow a real declaration further down the file.
+   */
+  memberOnly: boolean;
+};
+
+type DeclarationShape = {
+  name: string;
+  kind: string;
+  anchorOffset: number;
+  /** Its name qualifies what is declared inside it. */
+  container: boolean;
+  memberOnly: boolean;
+};
+
+type SymbolAnchor = {
+  offset: number;
+  /** Set when the name is declared in the requested file, unset when it is only used there. */
+  declaration?: FileDeclaration;
+  /** Other declarations of the file that the same request fits. */
+  alternatives: FileDeclaration[];
+};
+
+const MAX_SIMILAR_NAMES = 8;
+const MAX_DECLARED_ELSEWHERE = 8;
+const MAX_LISTED_ALTERNATIVES = 5;
+
+/** Thrown by the symbol tools when the request names nothing in the file; the tool layer answers with `result`. */
+export class SymbolNotFoundError extends Error {
+  readonly result: SymbolNotFoundResult;
+
+  constructor(result: SymbolNotFoundResult) {
+    super(result.notice);
+    this.name = 'SymbolNotFoundError';
+    this.result = result;
   }
-  return offset;
 }
 
-function getDeclaredName(node: ts.Node): string | undefined {
-  if (
-    ts.isFunctionDeclaration(node) ||
-    ts.isClassDeclaration(node) ||
-    ts.isInterfaceDeclaration(node) ||
-    ts.isTypeAliasDeclaration(node) ||
-    ts.isEnumDeclaration(node) ||
-    ts.isModuleDeclaration(node)
-  ) {
-    return node.name?.getText();
-  }
-
-  if (
-    ts.isVariableDeclaration(node) ||
-    ts.isPropertyDeclaration(node) ||
-    ts.isPropertySignature(node) ||
-    ts.isMethodDeclaration(node) ||
-    ts.isMethodSignature(node) ||
-    ts.isEnumMember(node)
-  ) {
-    if (ts.isIdentifier(node.name) || ts.isStringLiteral(node.name)) {
-      return node.name.getText().replace(/^['"]|['"]$/g, '');
-    }
+function readDeclarationName(name: ts.Node | undefined): string | undefined {
+  if (!name) {
     return undefined;
   }
+  if (ts.isIdentifier(name) || ts.isPrivateIdentifier(name) || ts.isStringLiteralLike(name) || ts.isNumericLiteral(name)) {
+    return name.text;
+  }
+  return undefined;
+}
 
-  if (ts.isExportSpecifier(node) || ts.isImportSpecifier(node)) {
-    return node.name.getText();
+function unwrapExpression(expression: ts.Expression): ts.Expression {
+  let current = expression;
+  while (
+    ts.isParenthesizedExpression(current) ||
+    ts.isAsExpression(current) ||
+    ts.isSatisfiesExpression(current) ||
+    ts.isNonNullExpression(current) ||
+    ts.isTypeAssertionExpression(current)
+  ) {
+    current = current.expression;
+  }
+  return current;
+}
+
+function isFunctionValued(expression: ts.Expression | undefined): boolean {
+  if (!expression) {
+    return false;
+  }
+  const value = unwrapExpression(expression);
+  return ts.isArrowFunction(value) || ts.isFunctionExpression(value);
+}
+
+function variableKind(node: ts.VariableDeclaration): string {
+  const flags = ts.getCombinedNodeFlags(node);
+  if (flags & ts.NodeFlags.Const) {
+    return 'const';
+  }
+  return flags & ts.NodeFlags.Let ? 'let' : 'var';
+}
+
+function describeDeclaration(node: ts.Node, sourceFile: ts.SourceFile): DeclarationShape | undefined {
+  const named = (
+    nameNode: ts.Node | undefined,
+    kind: string,
+    container: boolean,
+    memberOnly = false
+  ): DeclarationShape | undefined => {
+    const name = readDeclarationName(nameNode);
+    if (name === undefined || !nameNode) {
+      return undefined;
+    }
+    return { name, kind, anchorOffset: nameNode.getStart(sourceFile), container, memberOnly };
+  };
+
+  if (ts.isFunctionDeclaration(node) || ts.isClassDeclaration(node)) {
+    const kind = ts.isClassDeclaration(node) ? 'class' : 'function';
+    if (node.name) {
+      return named(node.name, kind, true);
+    }
+    // `export default class { … }`: the navigation tree and the outline call it `default`.
+    const defaultKeyword = node.modifiers?.find((modifier) => modifier.kind === ts.SyntaxKind.DefaultKeyword);
+    return defaultKeyword
+      ? { name: 'default', kind, anchorOffset: defaultKeyword.getStart(sourceFile), container: true, memberOnly: false }
+      : undefined;
+  }
+  if (ts.isInterfaceDeclaration(node)) return named(node.name, 'interface', true);
+  if (ts.isTypeAliasDeclaration(node)) return named(node.name, 'type', true);
+  if (ts.isEnumDeclaration(node)) return named(node.name, 'enum', true);
+  if (ts.isModuleDeclaration(node)) return named(node.name, 'module', true);
+  if (ts.isVariableDeclaration(node)) return named(node.name, variableKind(node), true);
+  if (ts.isPropertyDeclaration(node) || ts.isPropertySignature(node)) return named(node.name, 'property', true);
+  if (ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) return named(node.name, 'method', true);
+  if (ts.isGetAccessorDeclaration(node)) return named(node.name, 'getter', true);
+  if (ts.isSetAccessorDeclaration(node)) return named(node.name, 'setter', true);
+  if (ts.isConstructorDeclaration(node)) {
+    const keyword = node.getChildren(sourceFile).find((child) => child.kind === ts.SyntaxKind.ConstructorKeyword);
+    return {
+      name: 'constructor',
+      kind: 'constructor',
+      anchorOffset: (keyword ?? node).getStart(sourceFile),
+      container: true,
+      memberOnly: false
+    };
+  }
+  if (ts.isEnumMember(node)) return named(node.name, 'enum member', false);
+  if (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent)) {
+    return named(node.name, 'property', false);
+  }
+  if (ts.isImportSpecifier(node) || ts.isNamespaceImport(node) || ts.isImportEqualsDeclaration(node)) {
+    return named(node.name, 'import', false);
+  }
+  if (ts.isImportClause(node)) return named(node.name, 'import', false);
+  if (ts.isExportSpecifier(node)) return named(node.name, 'alias', false);
+  if (ts.isPropertyAssignment(node)) {
+    if (isFunctionValued(node.initializer)) return named(node.name, 'method', true, true);
+    if (ts.isObjectLiteralExpression(unwrapExpression(node.initializer))) return named(node.name, 'property', true, true);
   }
 
   return undefined;
 }
 
-function findDeclarationOffset(sourceFile: ts.SourceFile, symbol: string): number | undefined {
-  let result: number | undefined;
+/** Every named declaration of a file, in source order, with the names that enclose it. */
+function collectFileDeclarations(sourceFile: ts.SourceFile): FileDeclaration[] {
+  const declarations: FileDeclaration[] = [];
 
-  function visit(node: ts.Node): void {
-    if (result !== undefined) {
-      return;
+  function visit(node: ts.Node, containers: string[], local: boolean, parentLocal: boolean): void {
+    const shape = describeDeclaration(node, sourceFile);
+    let childContainers = containers;
+
+    if (shape) {
+      // A parameter property (`constructor(private readonly db: Db)`) is a member of the
+      // class, not something declared inside its constructor.
+      const isParameterProperty = ts.isParameter(node);
+      declarations.push({
+        name: shape.name,
+        kind: shape.kind,
+        anchorOffset: shape.anchorOffset,
+        memberOnly: shape.memberOnly,
+        containers: isParameterProperty ? containers.slice(0, -1) : containers,
+        local: isParameterProperty ? parentLocal : local,
+        node
+      });
+      if (shape.container) {
+        childContainers = [...containers, shape.name];
+      }
     }
 
-    const declaredName = getDeclaredName(node);
-    if (declaredName === symbol) {
-      const nameNode =
-        (node as ts.Declaration & { name?: ts.Node }).name ?? node;
-      result = nameNode.getStart(sourceFile);
-      return;
-    }
-
-    node.forEachChild(visit);
+    const childLocal = local || ts.isFunctionLike(node) || ts.isClassStaticBlockDeclaration(node);
+    node.forEachChild((child) => visit(child, childContainers, childLocal, local));
   }
 
-  visit(sourceFile);
-  return result;
+  visit(sourceFile, [], false, false);
+  return declarations;
 }
 
+function qualifiedNameOf(declaration: FileDeclaration): string {
+  return [...declaration.containers, declaration.name].join('.');
+}
+
+/** The member a qualified name ends with: `findByCustomer` for `Repo.findByCustomer`. */
+function lastPart(parts: string[]): string {
+  return parts[parts.length - 1] ?? '';
+}
+
+/** `Repo.findByCustomer` -> `['Repo', 'findByCustomer']`; anything that is not dotted names -> one part. */
+function splitQualifiedName(symbol: string): string[] {
+  const parts = symbol.split('.');
+  return parts.every((part) => part.trim().length > 0) ? parts.map((part) => part.trim()) : [symbol];
+}
+
+function endsWithParts(containers: string[], suffix: string[]): boolean {
+  if (suffix.length > containers.length) {
+    return false;
+  }
+  const offset = containers.length - suffix.length;
+  return suffix.every((part, index) => containers[offset + index] === part);
+}
+
+/** A string used as the name of a member: `{ 'content-type': … }`, `headers['content-type']`. */
+function isMemberNameLiteral(node: ts.Node): node is ts.StringLiteralLike {
+  if (!ts.isStringLiteralLike(node) || !node.parent) {
+    return false;
+  }
+  const parent = node.parent;
+  return (
+    (ts.isPropertyAssignment(parent) && parent.name === node) ||
+    (ts.isElementAccessExpression(parent) && parent.argumentExpression === node)
+  );
+}
+
+/** The first place the file uses `symbol` as a name: an identifier, or a string that names a member. */
 function findIdentifierOffset(sourceFile: ts.SourceFile, symbol: string): number | undefined {
   let result: number | undefined;
 
@@ -182,8 +341,13 @@ function findIdentifierOffset(sourceFile: ts.SourceFile, symbol: string): number
       return;
     }
 
-    if (ts.isIdentifier(node) && node.getText() === symbol) {
+    if ((ts.isIdentifier(node) || ts.isPrivateIdentifier(node)) && node.text === symbol) {
       result = node.getStart(sourceFile);
+      return;
+    }
+    if (isMemberNameLiteral(node) && node.text === symbol) {
+      // Past the opening quote, where the language service reads the name.
+      result = node.getStart(sourceFile) + 1;
       return;
     }
 
@@ -194,18 +358,359 @@ function findIdentifierOffset(sourceFile: ts.SourceFile, symbol: string): number
   return result;
 }
 
-function resolveSymbolAnchorOffset(sourceFile: ts.SourceFile, symbol: string): number {
-  const declarationOffset = findDeclarationOffset(sourceFile, symbol);
-  if (declarationOffset !== undefined) {
-    return declarationOffset;
+/** `a?.b!.c` and `a . b` read as `a.b.c`. */
+function normalizeAccessPath(text: string): string {
+  return text.replace(/\s+|[?!]/g, '');
+}
+
+/**
+ * A qualified name that no declaration of the file answers may still be written in it
+ * as an expression (`this.useCase.run`, `Factory.create`) or as a type (`ns.Type`):
+ * the member named there is the anchor.
+ */
+function findMemberAccessOffset(sourceFile: ts.SourceFile, parts: string[]): number | undefined {
+  const memberName = lastPart(parts);
+  const owner = parts.slice(0, -1).join('.');
+  let result: number | undefined;
+
+  const matchesOwner = (expression: ts.Node): boolean => {
+    const text = normalizeAccessPath(expression.getText(sourceFile));
+    return text === owner || text.endsWith(`.${owner}`);
+  };
+
+  function visit(node: ts.Node): void {
+    if (result !== undefined) {
+      return;
+    }
+
+    if (ts.isPropertyAccessExpression(node) && node.name.text === memberName && matchesOwner(node.expression)) {
+      result = node.name.getStart(sourceFile);
+      return;
+    }
+    if (ts.isQualifiedName(node) && node.right.text === memberName && matchesOwner(node.left)) {
+      result = node.right.getStart(sourceFile);
+      return;
+    }
+
+    node.forEachChild(visit);
   }
 
-  const identifierOffset = findIdentifierOffset(sourceFile, symbol);
-  if (identifierOffset !== undefined) {
-    return identifierOffset;
+  visit(sourceFile);
+  return result;
+}
+
+/**
+ * Finds what `symbol` names in the file: a declaration first, then a use. The name is
+ * never matched as raw text: a partial name or a mention in a comment used to anchor on
+ * whatever symbol sat at that position, and the caller got that symbol's answer under
+ * the name it asked for.
+ *
+ * When several declarations fit, the outermost one wins and, at the same depth, the
+ * first. That makes each of them reachable: the bare name is the module-level one, a
+ * qualified name is the member.
+ */
+function resolveSymbolAnchor(
+  sourceFile: ts.SourceFile,
+  symbol: string,
+  declarations: FileDeclaration[]
+): SymbolAnchor | undefined {
+  const parts = splitQualifiedName(symbol);
+  let matches = declarations.filter((declaration) => !declaration.memberOnly && declaration.name === symbol);
+
+  if (matches.length === 0 && parts.length > 1) {
+    const memberName = lastPart(parts);
+    const owner = parts.slice(0, -1);
+    matches = declarations.filter(
+      (declaration) => declaration.name === memberName && endsWithParts(declaration.containers, owner)
+    );
   }
 
-  return findSymbolOffset(sourceFile.getFullText(), symbol);
+  if (matches.length > 0) {
+    // Overloads, a getter with its setter and merged declarations share one qualified
+    // name: they are one symbol to the caller, not an ambiguity.
+    const distinct = new Map<string, FileDeclaration>();
+    for (const match of [...matches].sort((left, right) => left.containers.length - right.containers.length)) {
+      const key = qualifiedNameOf(match);
+      if (!distinct.has(key)) {
+        distinct.set(key, match);
+      }
+    }
+    const [declaration, ...alternatives] = [...distinct.values()];
+    if (declaration) {
+      return { offset: declaration.anchorOffset, declaration, alternatives };
+    }
+  }
+
+  // The whole name first: a string key may contain dots (`'home.title'`).
+  const usageOffset =
+    findIdentifierOffset(sourceFile, symbol) ??
+    (parts.length > 1 ? findMemberAccessOffset(sourceFile, parts) : undefined);
+  return usageOffset === undefined ? undefined : { offset: usageOffset, alternatives: [] };
+}
+
+function lineOf(sourceFile: ts.SourceFile, position: number): number {
+  return sourceFile.getLineAndCharacterOfPosition(position).line + 1;
+}
+
+/** Says which declaration a bare name was answered for, when the file has several. */
+function describeAmbiguity(sourceFile: ts.SourceFile, symbol: string, anchor: SymbolAnchor): string | undefined {
+  if (!anchor.declaration || anchor.alternatives.length === 0) {
+    return undefined;
+  }
+
+  const label = (declaration: FileDeclaration): string =>
+    `${qualifiedNameOf(declaration)} (line ${lineOf(sourceFile, declaration.anchorOffset)})`;
+  const listed = anchor.alternatives.slice(0, MAX_LISTED_ALTERNATIVES).map(label);
+  const hidden = anchor.alternatives.length - listed.length;
+  const others = hidden > 0 ? `${listed.join(', ')} and ${hidden} more` : listed.join(', ');
+
+  return (
+    `"${symbol}" fits ${anchor.alternatives.length + 1} declarations in this file. ` +
+    `This answer is for ${label(anchor.declaration)}. Others: ${others}. Pass one of these names as symbol to choose.`
+  );
+}
+
+function splitWords(name: string): string[] {
+  return name
+    .replace(/([a-z0-9])([A-Z])/g, '$1 $2')
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
+    .split(/[^A-Za-z0-9]+/)
+    .filter((word) => word.length > 0)
+    .map((word) => word.toLowerCase());
+}
+
+function editDistance(left: string, right: string): number {
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+
+  for (let row = 1; row <= left.length; row += 1) {
+    const current = [row];
+    for (let column = 1; column <= right.length; column += 1) {
+      const substitution = (previous[column - 1] ?? 0) + (left[row - 1] === right[column - 1] ? 0 : 1);
+      current.push(Math.min(substitution, (previous[column] ?? 0) + 1, (current[column - 1] ?? 0) + 1));
+    }
+    previous = current;
+  }
+
+  return previous[right.length] ?? 0;
+}
+
+/**
+ * How close a declared name is to the one that was asked for, 0 meaning unrelated.
+ * Three ways of being close, by decreasing weight: a typo (case, a few edits), one name
+ * containing the other, and a shared word of four letters or more (`findInvoice` and
+ * `findByCustomer`). Shorter words (`get`, `set`, `is`) relate nothing.
+ */
+function scoreNameSimilarity(requested: string, candidate: string): number {
+  const left = requested.toLowerCase();
+  const right = candidate.toLowerCase();
+  if (left === right) {
+    return 100;
+  }
+
+  const longest = Math.max(left.length, right.length);
+  const shortest = Math.min(left.length, right.length);
+  let score = 0;
+
+  const distance = editDistance(left, right);
+  if (distance <= Math.max(1, Math.floor(longest / 4))) {
+    score = 90 - distance;
+  }
+  if (shortest >= 3 && (left.includes(right) || right.includes(left))) {
+    score = Math.max(score, 60 + (20 * shortest) / longest);
+  }
+
+  const candidateWords = new Set(splitWords(candidate));
+  const sharedLetters = [...new Set(splitWords(requested))]
+    .filter((word) => word.length >= 4 && candidateWords.has(word))
+    .reduce((total, word) => total + word.length, 0);
+  if (sharedLetters > 0) {
+    score = Math.max(score, 20 + (40 * sharedLetters) / longest);
+  }
+
+  return score;
+}
+
+function findSimilarNames(
+  sourceFile: ts.SourceFile,
+  declarations: FileDeclaration[],
+  parts: string[]
+): SymbolSuggestion[] {
+  const requestedName = lastPart(parts);
+  const ranked = new Map<string, { suggestion: SymbolSuggestion; score: number }>();
+
+  for (const declaration of declarations) {
+    if (declaration.local) {
+      continue;
+    }
+    const score = scoreNameSimilarity(requestedName, declaration.name);
+    const name = qualifiedNameOf(declaration);
+    if (score <= 0 || ranked.has(name)) {
+      continue;
+    }
+    ranked.set(name, {
+      score,
+      suggestion: { name, kind: declaration.kind, line: lineOf(sourceFile, declaration.anchorOffset) }
+    });
+  }
+
+  return [...ranked.values()]
+    .sort((left, right) => right.score - left.score || left.suggestion.line - right.suggestion.line)
+    .slice(0, MAX_SIMILAR_NAMES)
+    .map((entry) => entry.suggestion);
+}
+
+function findDeclarationsElsewhere(
+  workspaceRoot: string,
+  languageService: ts.LanguageService,
+  requestFilePath: string,
+  parts: string[]
+): SymbolElsewhere[] {
+  const requestedName = lastPart(parts);
+  const owner = parts.length > 1 ? parts[parts.length - 2] : undefined;
+  const program = languageService.getProgram();
+  const found: Array<SymbolElsewhere & { ownerMatches: boolean }> = [];
+
+  // Declaration files are left out of the search itself: a name such as `map` or
+  // `create` would otherwise spend the whole result budget on lib and package typings.
+  for (const item of languageService.getNavigateToItems(requestedName, 200, undefined, true)) {
+    if (item.name !== requestedName || item.fileName === requestFilePath || isWithinNodeModules(item.fileName)) {
+      continue;
+    }
+    const sourceFile = program?.getSourceFile(item.fileName);
+    if (!sourceFile) {
+      continue;
+    }
+    found.push({
+      name: item.containerName ? `${item.containerName}.${item.name}` : item.name,
+      kind: navigateToKindToString(item.kind),
+      filePath: relative(workspaceRoot, item.fileName).replaceAll('\\', '/'),
+      line: lineOf(sourceFile, item.textSpan.start),
+      ownerMatches: owner !== undefined && item.containerName === owner
+    });
+  }
+
+  return found
+    .sort(
+      (left, right) =>
+        Number(right.ownerMatches) - Number(left.ownerMatches) ||
+        left.filePath.localeCompare(right.filePath) ||
+        left.line - right.line
+    )
+    .slice(0, MAX_DECLARED_ELSEWHERE)
+    .map(({ name, kind, filePath, line }) => ({ name, kind, filePath, line }));
+}
+
+function createSymbolNotFoundError(params: {
+  workspaceRoot: string;
+  languageService: ts.LanguageService;
+  sourceFile: ts.SourceFile;
+  declarations: FileDeclaration[];
+  symbol: string;
+  reason: SymbolNotFoundResult['reason'];
+}): SymbolNotFoundError {
+  const parts = splitQualifiedName(params.symbol);
+  const sourceFilePath = relative(params.workspaceRoot, params.sourceFile.fileName).replaceAll('\\', '/');
+  const similarInFile = findSimilarNames(params.sourceFile, params.declarations, parts);
+  const declaredElsewhere = findDeclarationsElsewhere(
+    params.workspaceRoot,
+    params.languageService,
+    params.sourceFile.fileName,
+    parts
+  );
+
+  const what =
+    params.reason === 'symbol-not-in-file'
+      ? `"${params.symbol}" is not declared or used in ${sourceFilePath}.`
+      : `"${params.symbol}" is used in ${sourceFilePath}, but the type checker finds no declaration for it (an untyped or dynamically built member).`;
+  const leads = [
+    similarInFile.length > 0 ? 'a name from similarInFile' : undefined,
+    declaredElsewhere.length > 0 ? 'a filePath from declaredElsewhere' : undefined
+  ].filter((lead): lead is string => lead !== undefined);
+  const next =
+    leads.length > 0
+      ? `Retry with ${leads.join(', or with ')}.`
+      : 'getFileOutline lists what this file declares, and findSymbol searches the workspace by name.';
+
+  return new SymbolNotFoundError({
+    symbol: params.symbol,
+    sourceFilePath,
+    found: false,
+    reason: params.reason,
+    notice: `${what} ${next}`,
+    similarInFile,
+    declaredElsewhere
+  });
+}
+
+type SymbolRequest = {
+  workspaceRoot: string;
+  symbol: string;
+  resolvedFilePath: string;
+  sourceFilePath: string;
+  languageService: ts.LanguageService;
+  requestSourceFile: ts.SourceFile;
+  declarations: FileDeclaration[];
+  anchor: SymbolAnchor;
+  /** Present when the bare name fits several declarations of the file. */
+  notice?: string;
+};
+
+/** The shared first step of every tool that takes `filePath` and `symbol`. */
+function openSymbolRequest(workspaceRoot: string, filePath: string, symbol: string): SymbolRequest {
+  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
+  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
+  const requestSourceFile = languageService.getProgram()?.getSourceFile(resolvedFilePath);
+  if (!requestSourceFile) {
+    throw new Error(`unable to read source file: ${filePath}`);
+  }
+
+  const declarations = collectFileDeclarations(requestSourceFile);
+  const anchor = resolveSymbolAnchor(requestSourceFile, symbol, declarations);
+  if (!anchor) {
+    throw createSymbolNotFoundError({
+      workspaceRoot,
+      languageService,
+      sourceFile: requestSourceFile,
+      declarations,
+      symbol,
+      reason: 'symbol-not-in-file'
+    });
+  }
+
+  return {
+    workspaceRoot,
+    symbol,
+    resolvedFilePath,
+    sourceFilePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
+    languageService,
+    requestSourceFile,
+    declarations,
+    anchor,
+    notice: describeAmbiguity(requestSourceFile, symbol, anchor)
+  };
+}
+
+/**
+ * A name that is only used in the file, and that the type checker resolves to nothing
+ * (a member of an `any`), has no definition and no references to report. Say so: an
+ * empty list would read as "defined nowhere" or "used nowhere".
+ */
+function assertResolved(request: SymbolRequest, resultCount: number): void {
+  if (resultCount > 0 || request.anchor.declaration) {
+    return;
+  }
+  throw createSymbolNotFoundError({
+    workspaceRoot: request.workspaceRoot,
+    languageService: request.languageService,
+    sourceFile: request.requestSourceFile,
+    declarations: request.declarations,
+    symbol: request.symbol,
+    reason: 'definition-not-resolved'
+  });
+}
+
+function withNotice(request: SymbolRequest): { notice?: string } {
+  return request.notice === undefined ? {} : { notice: request.notice };
 }
 
 function isWithinNodeModules(filePath: string): boolean {
@@ -352,7 +857,7 @@ function buildOutlineSignature(node: ts.Node | undefined, checker: ts.TypeChecke
     return `function ${name}(${parameters}): ${returnType}`;
   }
 
-  if (ts.isMethodDeclaration(node)) {
+  if (ts.isMethodDeclaration(node) || ts.isMethodSignature(node)) {
     const name = node.name.getText();
     const parameters = buildParametersSignature(node, checker);
     const returnType = resolveReturnTypeForSignatureNode(node, checker);
@@ -362,6 +867,27 @@ function buildOutlineSignature(node: ts.Node | undefined, checker: ts.TypeChecke
   if (ts.isConstructorDeclaration(node)) {
     const parameters = buildParametersSignature(node, checker);
     return `constructor(${parameters})`;
+  }
+
+  if (ts.isGetAccessorDeclaration(node)) {
+    return `getter ${node.name.getText()}(): ${resolveReturnTypeForSignatureNode(node, checker)}`;
+  }
+
+  if (ts.isSetAccessorDeclaration(node)) {
+    return `setter ${node.name.getText()}(${buildParametersSignature(node, checker)})`;
+  }
+
+  if (ts.isPropertyAssignment(node)) {
+    const value = unwrapExpression(node.initializer);
+    if (ts.isArrowFunction(value) || ts.isFunctionExpression(value)) {
+      const parameters = buildParametersSignature(value, checker);
+      return `method ${node.name.getText()}(${parameters}): ${resolveReturnTypeForSignatureNode(value, checker)}`;
+    }
+    return `property ${node.name.getText()}: ${getTypeText(checker, node)}`;
+  }
+
+  if (ts.isModuleDeclaration(node)) {
+    return `namespace ${node.name.getText()}`;
   }
 
   if (ts.isClassDeclaration(node)) {
@@ -386,7 +912,8 @@ function buildOutlineSignature(node: ts.Node | undefined, checker: ts.TypeChecke
     return `${prefix} ${node.name.getText()}: ${getTypeText(checker, node, node.type)}`;
   }
 
-  return `${declarationKind} ${node.getText()}`;
+  // Whatever else the navigation tree names: its first line, never a body.
+  return `${declarationKind} ${(node.getText().split('\n')[0] ?? '').trimEnd()}`;
 }
 
 function cleanSignatureText(signature?: string): string | undefined {
@@ -411,41 +938,147 @@ function normalizeSymbolKindFilters(options?: { symbolKinds?: string[] }): Set<s
   return new Set(normalizedKinds);
 }
 
-function filterOutlineItems(items: CollectedOutlineItem[], allowedKinds: Set<string> | null): CollectedOutlineItem[] {
-  if (!allowedKinds) {
-    return items;
-  }
+/** An import binding. The navigation tree calls it `alias`, like a re-export. */
+const IMPORT_KIND = 'import';
 
-  return items.filter((item) => allowedKinds.has(item.kind.toLowerCase()));
+type OutlineContext = {
+  sourceFile: ts.SourceFile;
+  checker: ts.TypeChecker;
+  allowedKinds: Set<string> | null;
+  summaryOnly: boolean;
+  /** Start and end of each import statement of the file. */
+  importRanges: Array<[number, number]>;
+  /** Import bindings left out because the caller named no kinds. */
+  omittedImports: number;
+};
+
+function collectImportRanges(sourceFile: ts.SourceFile): Array<[number, number]> {
+  return sourceFile.statements
+    .filter((statement) => ts.isImportDeclaration(statement) || ts.isImportEqualsDeclaration(statement))
+    .map((statement) => [statement.getStart(sourceFile), statement.getEnd()]);
 }
 
-function toFileOutlineItem(
-  sourceFile: ts.SourceFile,
-  checker: ts.TypeChecker,
-  item: ts.NavigationTree
-): CollectedOutlineItem | null {
-  if (!item.nameSpan || item.nameSpan.start < 0 || item.nameSpan.length <= 0) {
-    return null;
+/**
+ * Where an outline item is anchored: its name. A constructor and an unnamed default
+ * export (`export default class { … }`) have none and are anchored on their first token.
+ * Every other unnamed item is a callback, which is not something a caller looks up.
+ */
+function outlineAnchorPosition(item: ts.NavigationTree): number | undefined {
+  if (item.nameSpan && item.nameSpan.start >= 0 && item.nameSpan.length > 0) {
+    return item.nameSpan.start;
   }
+  const isUnnamedDefault =
+    item.text === 'default' &&
+    (item.kind === ts.ScriptElementKind.classElement || item.kind === ts.ScriptElementKind.functionElement);
+  return item.kind === ts.ScriptElementKind.constructorImplementationElement || isUnnamedDefault
+    ? item.spans[0]?.start
+    : undefined;
+}
 
-  const startPosition = item.spans[0]?.start ?? item.nameSpan.start;
-  const endPosition = (item.spans[0]?.start ?? item.nameSpan.start) + (item.spans[0]?.length ?? item.nameSpan.length);
+/** The object literal or class expression a variable or property is initialised with. */
+function memberBearingValue(node: ts.Node | undefined): ts.ObjectLiteralExpression | ts.ClassExpression | undefined {
+  if (!node || !(ts.isVariableDeclaration(node) || ts.isPropertyDeclaration(node) || ts.isPropertyAssignment(node))) {
+    return undefined;
+  }
+  const value = node.initializer ? unwrapExpression(node.initializer) : undefined;
+  return value && (ts.isObjectLiteralExpression(value) || ts.isClassExpression(value)) ? value : undefined;
+}
 
-  const start = toLineColumn(sourceFile, startPosition);
-  const end = toLineColumn(sourceFile, endPosition);
-  const declarationNode = findBestDeclarationNode(sourceFile, item.nameSpan.start);
+/** A method, or an object literal that holds one at any depth (`{ api: { get() {} } }`). */
+function carriesMethods(item: ts.NavigationTree, sourceFile: ts.SourceFile): boolean {
+  if (item.kind === ts.ScriptElementKind.memberFunctionElement) {
+    return true;
+  }
+  const position = outlineAnchorPosition(item);
+  const value = position === undefined ? undefined : memberBearingValue(findBestDeclarationNode(sourceFile, position));
+  return (
+    value !== undefined &&
+    ts.isObjectLiteralExpression(value) &&
+    (item.childItems ?? []).some((child) => carriesMethods(child, sourceFile))
+  );
+}
 
-  return {
-    kind: item.kind,
-    symbol: {
+/**
+ * What an item lists under itself. A class lists every member and a namespace every
+ * declaration, because that is where the code of such a file lives. An interface and an
+ * object literal list their methods only: their data fields are read in one call with
+ * getSymbolContent, and listing them would multiply the payload of a file of types.
+ * Nothing is listed under a function: its locals are not what a caller navigates to.
+ */
+function outlineMembers(
+  item: ts.NavigationTree,
+  kind: string,
+  node: ts.Node | undefined,
+  sourceFile: ts.SourceFile
+): readonly ts.NavigationTree[] {
+  const children = item.childItems ?? [];
+  const value = memberBearingValue(node);
+  if (kind === 'class' || kind === 'module' || (value && ts.isClassExpression(value))) {
+    return children;
+  }
+  if (kind === 'interface' || value) {
+    return children.filter((child) => carriesMethods(child, sourceFile));
+  }
+  return [];
+}
+
+function collectOutlineItems(
+  items: readonly ts.NavigationTree[],
+  context: OutlineContext
+): Record<string, FileOutlineItem[]> | undefined {
+  // A Map, not an object: `constructor` is one of the kinds, and on a plain object that
+  // key already names Object's own.
+  const buckets = new Map<string, FileOutlineItem[]>();
+
+  for (const item of items) {
+    const position = outlineAnchorPosition(item);
+    if (position === undefined) {
+      continue;
+    }
+
+    const isImport =
+      item.kind === ts.ScriptElementKind.alias && context.importRanges.some(([start, end]) => position >= start && position < end);
+    const kind = isImport ? IMPORT_KIND : item.kind;
+    const declarationNode = findBestDeclarationNode(context.sourceFile, position);
+    const members = collectOutlineItems(outlineMembers(item, kind, declarationNode, context.sourceFile), context);
+
+    const included = context.allowedKinds ? context.allowedKinds.has(kind.toLowerCase()) : !isImport;
+    // A container of another kind is kept when it carries members that were asked for.
+    if (!included && !members) {
+      if (isImport && !context.allowedKinds) {
+        context.omittedImports += 1;
+      }
+      continue;
+    }
+
+    const span = item.spans[0] ?? item.nameSpan ?? { start: position, length: 0 };
+    const start = toLineColumn(context.sourceFile, span.start);
+    const end = toLineColumn(context.sourceFile, span.start + span.length);
+    const signature = context.summaryOnly
+      ? undefined
+      : cleanSignatureText(buildOutlineSignature(declarationNode, context.checker, kind));
+
+    const bucket = buckets.get(kind) ?? [];
+    bucket.push({
       name: item.text,
       startLine: start.line,
       startColumn: start.column,
       endLine: end.line,
       endColumn: end.column,
-      signature: cleanSignatureText(buildOutlineSignature(declarationNode, checker, item.kind))
-    }
-  };
+      ...(signature === undefined ? {} : { signature }),
+      ...(members ? { members } : {})
+    });
+    buckets.set(kind, bucket);
+  }
+
+  if (buckets.size === 0) {
+    return undefined;
+  }
+
+  for (const bucket of buckets.values()) {
+    bucket.sort((left, right) => left.startLine - right.startLine || left.startColumn - right.startColumn);
+  }
+  return Object.fromEntries(buckets);
 }
 
 function resolveImplementationEntries(
@@ -484,7 +1117,16 @@ function isDeclarationNode(node: ts.Node): boolean {
     ts.isPropertyDeclaration(node) ||
     ts.isGetAccessorDeclaration(node) ||
     ts.isSetAccessorDeclaration(node) ||
-    ts.isConstructorDeclaration(node)
+    ts.isConstructorDeclaration(node) ||
+    // Members and containers that are symbols in their own right. Without them a
+    // namespace has no node of its own (and the whole file was returned for it), and an
+    // interface member is answered with the whole interface.
+    ts.isModuleDeclaration(node) ||
+    ts.isMethodSignature(node) ||
+    ts.isPropertySignature(node) ||
+    ts.isEnumMember(node) ||
+    ts.isPropertyAssignment(node) ||
+    (ts.isParameter(node) && ts.isParameterPropertyDeclaration(node, node.parent))
   );
 }
 
@@ -628,16 +1270,12 @@ export function findDefinitionsBySymbol(
   symbol: string,
   options?: SymbolResolutionOptions
 ): SymbolQueryResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { resolvedFilePath, languageService } = request;
+  const offset = request.anchor.offset;
 
   const definitions = languageService.getDefinitionAtPosition(resolvedFilePath, offset) ?? [];
+  assertResolved(request, definitions.length);
 
   const rawLocations = definitions
     .map((definition) => {
@@ -652,8 +1290,9 @@ export function findDefinitionsBySymbol(
 
   return {
     symbol,
-    sourceFilePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
-    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options))
+    sourceFilePath: request.sourceFilePath,
+    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options)),
+    ...withNotice(request)
   };
 }
 
@@ -663,16 +1302,12 @@ export function findReferencesBySymbol(
   symbol: string,
   options?: SymbolResolutionOptions
 ): SymbolQueryResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { resolvedFilePath, languageService } = request;
+  const offset = request.anchor.offset;
 
   const references = languageService.getReferencesAtPosition(resolvedFilePath, offset) ?? [];
+  assertResolved(request, references.length);
 
   const rawLocations = references
     .map((reference) => {
@@ -687,8 +1322,9 @@ export function findReferencesBySymbol(
 
   return {
     symbol,
-    sourceFilePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
-    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options))
+    sourceFilePath: request.sourceFilePath,
+    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options)),
+    ...withNotice(request)
   };
 }
 
@@ -698,14 +1334,9 @@ export function findImplementationsBySymbol(
   symbol: string,
   options?: SymbolResolutionOptions
 ): SymbolQueryResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { resolvedFilePath, languageService } = request;
+  const offset = request.anchor.offset;
 
   const implementations = resolveImplementationEntries(languageService, resolvedFilePath, offset);
 
@@ -723,8 +1354,9 @@ export function findImplementationsBySymbol(
 
   return {
     symbol,
-    sourceFilePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
-    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options))
+    sourceFilePath: request.sourceFilePath,
+    ...groupSymbolLocations(applyResolutionFilters(rawLocations, options)),
+    ...withNotice(request)
   };
 }
 
@@ -756,19 +1388,14 @@ export function findCallersBySymbol(
   filePath: string,
   symbol: string
 ): FindCallersResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { resolvedFilePath, languageService } = request;
+  const offset = request.anchor.offset;
 
-  const sourceFilePath = relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/');
+  const { sourceFilePath } = request;
   const hierarchyItem = resolveCallHierarchyItem(languageService, resolvedFilePath, offset);
   if (!hierarchyItem) {
-    return { symbol, sourceFilePath, callers: [] };
+    return { symbol, sourceFilePath, callers: [], ...withNotice(request) };
   }
 
   const incomingCalls = languageService.provideCallHierarchyIncomingCalls(
@@ -792,7 +1419,7 @@ export function findCallersBySymbol(
     }
   }
 
-  return { symbol, sourceFilePath, callers };
+  return { symbol, sourceFilePath, callers, ...withNotice(request) };
 }
 
 export function findCalleesBySymbol(
@@ -800,19 +1427,14 @@ export function findCalleesBySymbol(
   filePath: string,
   symbol: string
 ): FindCalleesResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { resolvedFilePath, languageService, requestSourceFile } = request;
+  const offset = request.anchor.offset;
 
-  const sourceFilePath = relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/');
+  const { sourceFilePath } = request;
   const hierarchyItem = resolveCallHierarchyItem(languageService, resolvedFilePath, offset);
   if (!hierarchyItem) {
-    return { symbol, sourceFilePath, callees: [] };
+    return { symbol, sourceFilePath, callees: [], ...withNotice(request) };
   }
 
   const outgoingCalls = languageService.provideCallHierarchyOutgoingCalls(
@@ -833,7 +1455,7 @@ export function findCalleesBySymbol(
     }
   }
 
-  return { symbol, sourceFilePath, callees };
+  return { symbol, sourceFilePath, callees, ...withNotice(request) };
 }
 
 function navigateToKindToString(kind: string): string {
@@ -902,33 +1524,24 @@ export function getFileOutline(
   const checker = program?.getTypeChecker();
 
   if (!sourceFile || !checker) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
+    throw new Error(`unable to read source file: ${filePath}`);
   }
 
-  const allowedKinds = normalizeSymbolKindFilters(options);
-  const summaryOnly = options?.summaryOnly === true;
-
-  const allSymbols = (navTree.childItems ?? [])
-    .map((item) => toFileOutlineItem(sourceFile, checker, item))
-    .filter((item): item is CollectedOutlineItem => Boolean(item));
-  const symbols = filterOutlineItems(allSymbols, allowedKinds);
-  const symbolsByKind: Record<string, FileOutlineItem[]> = {};
-
-  for (const item of symbols) {
-    const kindBucket = symbolsByKind[item.kind] ?? [];
-    if (summaryOnly) {
-      const { name, startLine, startColumn, endLine, endColumn } = item.symbol;
-      kindBucket.push({ name, startLine, startColumn, endLine, endColumn });
-    } else {
-      kindBucket.push(item.symbol);
-    }
-    symbolsByKind[item.kind] = kindBucket;
-  }
+  const context: OutlineContext = {
+    sourceFile,
+    checker,
+    allowedKinds: normalizeSymbolKindFilters(options),
+    summaryOnly: options?.summaryOnly === true,
+    importRanges: collectImportRanges(sourceFile),
+    omittedImports: 0
+  };
+  const symbolsByKind = collectOutlineItems(navTree.childItems ?? [], context) ?? {};
 
   return {
     filePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
-    appliedKinds: allowedKinds ? [...allowedKinds] : [],
-    symbolsByKind
+    appliedKinds: context.allowedKinds ? [...context.allowedKinds] : [],
+    symbolsByKind,
+    ...(context.omittedImports > 0 ? { omittedImports: context.omittedImports } : {})
   };
 }
 
@@ -959,35 +1572,40 @@ function truncateContent(
   };
 }
 
+/** The declaration `getSymbolContent` returns: the one in the file, or the one an import leads to. */
+function locateDeclaration(request: SymbolRequest): { sourceFile: ts.SourceFile; node: ts.Node } {
+  const declaration = request.anchor.declaration;
+  // Declared in the requested file: that node is the answer. Only an import or a
+  // re-export has to be followed to the file that really declares the symbol.
+  if (declaration && declaration.kind !== IMPORT_KIND && declaration.kind !== 'alias') {
+    return { sourceFile: request.requestSourceFile, node: declaration.node };
+  }
+
+  const { languageService } = request;
+  const definition = (languageService.getDefinitionAtPosition(request.resolvedFilePath, request.anchor.offset) ?? [])[0];
+  const sourceFile = definition ? languageService.getProgram()?.getSourceFile(definition.fileName) : undefined;
+  if (!definition || !sourceFile) {
+    throw createSymbolNotFoundError({
+      workspaceRoot: request.workspaceRoot,
+      languageService,
+      sourceFile: request.requestSourceFile,
+      declarations: request.declarations,
+      symbol: request.symbol,
+      reason: 'definition-not-resolved'
+    });
+  }
+
+  return { sourceFile, node: findBestDeclarationNode(sourceFile, definition.textSpan.start) ?? sourceFile };
+}
+
 export function getSymbolContent(
   workspaceRoot: string,
   filePath: string,
   symbol: string,
   options?: GetSymbolContentOptions
 ): SymbolContentResult {
-  const resolvedFilePath = resolveTargetFilePath(workspaceRoot, filePath);
-  const languageService = createLanguageService(workspaceRoot, resolvedFilePath);
-  const program = languageService.getProgram();
-  const requestSourceFile = program?.getSourceFile(resolvedFilePath);
-  if (!requestSourceFile) {
-    throw new Error(`unable to read source file: ${resolvedFilePath}`);
-  }
-  const offset = resolveSymbolAnchorOffset(requestSourceFile, symbol);
-
-  const definitions = languageService.getDefinitionAtPosition(resolvedFilePath, offset) ?? [];
-  const targetDefinition = definitions[0];
-
-  if (!targetDefinition) {
-    throw new Error(`no definition found for symbol: ${symbol}`);
-  }
-
-  const sourceFile = languageService.getProgram()?.getSourceFile(targetDefinition.fileName);
-  if (!sourceFile) {
-    throw new Error(`unable to resolve definition file: ${targetDefinition.fileName}`);
-  }
-
-  const declarationNode = findBestDeclarationNode(sourceFile, targetDefinition.textSpan.start);
-  const node = declarationNode ?? sourceFile;
+  const request = openSymbolRequest(workspaceRoot, filePath, symbol);
+  const { sourceFile, node } = locateDeclaration(request);
 
   const start = toLineColumn(sourceFile, node.getStart(sourceFile));
   const end = toLineColumn(sourceFile, node.getEnd());
@@ -999,7 +1617,7 @@ export function getSymbolContent(
 
   return {
     symbol,
-    sourceFilePath: relative(workspaceRoot, resolvedFilePath).replaceAll('\\', '/'),
+    sourceFilePath: request.sourceFilePath,
     declarationFilePath: relative(workspaceRoot, sourceFile.fileName).replaceAll('\\', '/'),
     startLine: start.line,
     startColumn: start.column,
@@ -1007,7 +1625,8 @@ export function getSymbolContent(
     endColumn: end.column,
     content,
     truncated,
-    ...(truncatedAtLine === undefined ? {} : { truncatedAtLine })
+    ...(truncatedAtLine === undefined ? {} : { truncatedAtLine }),
+    ...withNotice(request)
   };
 }
 
