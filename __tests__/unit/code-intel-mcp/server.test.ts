@@ -400,6 +400,9 @@ describe('mcp skeleton server', () => {
   });
 
   it('surfaces underlying error message when an MCP tool throws', async () => {
+    const structSpy = vi.spyOn(astGrepService, 'searchStructWithAstGrep').mockImplementation(() => {
+      throw new Error('engine exploded');
+    });
     const { baseUrl, close } = await startServer();
     const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
 
@@ -410,13 +413,7 @@ describe('mcp skeleton server', () => {
         jsonrpc: '2.0',
         id: 99,
         method: 'tools/call',
-        params: {
-          name: 'getFileOutline',
-          arguments: {
-            workspaceRoot,
-            filePath: 'src/does-not-exist.ts'
-          }
-        }
+        params: { name: 'searchStruct', arguments: { workspaceRoot, query: 'foo($A)' } }
       })
     });
 
@@ -430,8 +427,180 @@ describe('mcp skeleton server', () => {
     expect(json.jsonrpc).toBe('2.0');
     expect(json.id).toBe(99);
     expect(json.error.code).toBe(-32603);
-    expect(json.error.message).toContain('file not found');
-    expect(json.error.message).not.toBe('Internal error');
+    expect(json.error.message).toBe('Internal error: engine exploded');
+
+    structSpy.mockRestore();
+    await close();
+    runningServer = undefined;
+  });
+
+  it('answers a file that does not exist as an invalid request naming the path as given', async () => {
+    const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
+    const { baseUrl, close } = await startServer(workspaceRoot);
+
+    const mcpResponse = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 100,
+        method: 'tools/call',
+        params: { name: 'getFileOutline', arguments: { filePath: 'src/does-not-exist.ts' } }
+      })
+    });
+    const mcpJson = (await mcpResponse.json()) as { error: { code: number; message: string } };
+
+    expect(mcpResponse.status).toBe(400);
+    expect(mcpJson.error.code).toBe(-32602);
+    // The caller's own spelling: an absolute path is not its to correct, and not ours to print.
+    expect(mcpJson.error.message).toBe('file not found: src/does-not-exist.ts');
+
+    const httpResponse = await fetch(`${baseUrl}/tools/getSymbolContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ filePath: 'src/does-not-exist.ts', symbol: 'anything' })
+    });
+    const httpJson = (await httpResponse.json()) as { ok: boolean; error: string };
+
+    expect(httpResponse.status).toBe(400);
+    expect(httpJson).toEqual({ ok: false, error: 'file not found: src/does-not-exist.ts' });
+
+    await close();
+    runningServer = undefined;
+  });
+
+  // `targetSymbol` lives in src/symbol-anchor.ts. Asked for in another file, it used to
+  // come back as "Internal error: symbol not found in source file".
+  const symbolInAnotherFile = {
+    symbol: 'targetSymbol',
+    sourceFilePath: 'src/definitions.ts',
+    found: false,
+    reason: 'symbol-not-in-file',
+    similarInFile: [],
+    declaredElsewhere: [{ name: 'targetSymbol', kind: 'function', filePath: 'src/symbol-anchor.ts', line: 10 }]
+  };
+
+  it('answers a symbol that is not in the file as a result over MCP', async () => {
+    const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
+    const { baseUrl, close } = await startServer(workspaceRoot);
+    const expected = symbolInAnotherFile;
+
+    const mcpResponse = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 101,
+        method: 'tools/call',
+        params: { name: 'getSymbolContent', arguments: { filePath: 'src/definitions.ts', symbol: 'targetSymbol' } }
+      })
+    });
+    const mcpJson = (await mcpResponse.json()) as {
+      error?: unknown;
+      result: { isError: boolean; structuredContent: Record<string, unknown>; content: Array<{ text: string }> };
+    };
+
+    expect(mcpResponse.status).toBe(200);
+    expect(mcpJson.error).toBeUndefined();
+    expect(mcpJson.result.isError).toBe(false);
+    expect(mcpJson.result.structuredContent).toMatchObject(expected);
+    expect(mcpJson.result.structuredContent.notice).toContain('declaredElsewhere');
+    expect(JSON.parse(mcpJson.result.content[0]?.text ?? '{}')).toMatchObject(expected);
+
+    await close();
+    runningServer = undefined;
+  });
+
+  it('answers a symbol that is not in the file as a result over HTTP', async () => {
+    const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
+    const { baseUrl, close } = await startServer(workspaceRoot);
+    const expected = symbolInAnotherFile;
+
+    for (const tool of ['findReferences', 'findCallers']) {
+      const httpResponse = await fetch(`${baseUrl}/tools/${tool}`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ filePath: 'src/definitions.ts', symbol: 'targetSymbol' })
+      });
+      const httpJson = (await httpResponse.json()) as { ok: boolean; tool: string; data: Record<string, unknown> };
+
+      expect(httpResponse.status).toBe(200);
+      expect(httpJson.ok).toBe(true);
+      expect(httpJson.tool).toBe(tool);
+      expect(httpJson.data).toMatchObject(expected);
+    }
+
+    await close();
+    runningServer = undefined;
+  });
+
+  it('requires workspaceRoot in the MCP schema only when the server was started without one', async () => {
+    const listTools = async (baseUrl: string) => {
+      const response = await fetch(`${baseUrl}/mcp`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 102, method: 'tools/list' })
+      });
+      const json = (await response.json()) as {
+        result: {
+          tools: Array<{
+            name: string;
+            inputSchema: { required: string[]; properties: Record<string, { description: string }> };
+          }>;
+        };
+      };
+      return json.result.tools;
+    };
+
+    const withoutRoot = await startServer();
+    for (const tool of await listTools(withoutRoot.baseUrl)) {
+      expect(tool.inputSchema.required, tool.name).toContain('workspaceRoot');
+    }
+    await withoutRoot.close();
+
+    // The README tells callers not to pass workspaceRoot once the server has one. A
+    // schema that still required it made a validating client reject that very call.
+    const workspaceRoot = resolve(process.cwd(), 'services/code-intel-mcp/fixtures/self-test-workspace');
+    const withRoot = await startServer(workspaceRoot);
+    const tools = await listTools(withRoot.baseUrl);
+    for (const tool of tools) {
+      expect(tool.inputSchema.required, tool.name).not.toContain('workspaceRoot');
+      expect(tool.inputSchema.properties.workspaceRoot?.description, tool.name).toContain('Leave out');
+    }
+    expect(tools.find((tool) => tool.name === 'getSymbolContent')?.inputSchema.required).toEqual(['filePath', 'symbol']);
+    expect(tools.find((tool) => tool.name === 'findSymbol')?.inputSchema.required).toEqual(['symbol']);
+
+    await withRoot.close();
+    runningServer = undefined;
+  });
+
+  it('tells agents how to name a member and what found: false means', async () => {
+    const { baseUrl, close } = await startServer();
+
+    const initialize = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 103, method: 'initialize' })
+    });
+    const instructions = ((await initialize.json()) as { result: { instructions: string } }).result.instructions;
+
+    expect(instructions).toContain('findSymbol first');
+    expect(instructions).toContain('`found: false`');
+    expect(instructions).toContain('`similarInFile`');
+    expect(instructions).toContain('`declaredElsewhere`');
+
+    const describe = await fetch(`${baseUrl}/tools/describe`);
+    const tools = ((await describe.json()) as { tools: Array<{ name: string; description: string }> }).tools;
+    const symbolContent = tools.find((tool) => tool.name === 'getSymbolContent')?.description ?? '';
+    const fileOutline = tools.find((tool) => tool.name === 'getFileOutline')?.description ?? '';
+
+    expect(symbolContent).toContain('`Class.method`');
+    expect(symbolContent).toContain('`found: false`');
+    expect(fileOutline).toContain('`members`');
+    expect(fileOutline).toContain('`omittedImports`');
+    // Same budget as the module-graph tools: these strings are paid for on every session.
+    expect(symbolContent.length).toBeLessThanOrEqual(480);
+    expect(fileOutline.length).toBeLessThanOrEqual(480);
 
     await close();
     runningServer = undefined;

@@ -137,14 +137,49 @@ curl -X POST http://127.0.0.1:4545/tools/findReferences \
 
 ### Typical agent workflow
 
-1. Call `getFileOutline` to understand file structure.
-2. Call `getSymbolContent` for the exact function, class, or type you need.
-3. Call `findReferences` or `findDefinitions` to trace impact.
-4. Use `dependencyGraph` when imports and module flow matter.
-5. Use `searchStruct` for AST-shaped code patterns.
-6. Fall back to `searchText` for literal strings, comments, or error messages.
+1. Call `findSymbol` when you know a name but not the file it lives in.
+2. Call `getFileOutline` to understand file structure and to read the names of a class's members.
+3. Call `getSymbolContent` for the exact function, class, method, or type you need.
+4. Call `findReferences` or `findDefinitions` to trace impact.
+5. Use `dependencyGraph` when imports and module flow matter.
+6. Use `searchStruct` for AST-shaped code patterns.
+7. Fall back to `searchText` for literal strings, comments, or error messages.
 
 ## Tool Guide
+
+### Naming a symbol in a file
+
+`findDefinitions`, `findReferences`, `findImplementations`, `findCallers`, `findCallees` and `getSymbolContent` take a `filePath` and a `symbol`. The symbol is a name **declared or used in that file**:
+
+- A bare name: `buildInvoice`, `InvoiceRepository`. A name the file only imports or calls works too, and is followed to its declaration.
+- A qualified name for a member: `InvoiceRepository.findByCustomer`, `InvoiceRepository.constructor`, `Formatting.pad` (namespace), `mailer.send` (object literal), `buildInvoice.total` (a local). This is the form to use after `findSymbol`, which returns the container as `containerName`. An expression written in the file works as well: `this.useCase.run`, `Factory.create`.
+- An unnamed `export default class` or `function` is called `default`.
+
+The name is matched as a whole name, never as text: `findBy` does not match `findByCustomer`, and a mention in a comment or a string is not a match.
+
+**When a bare name fits several declarations** of the file (the same method name in two classes, the same local in two functions), the answer is for the outermost one, and the first of them at the same depth. The result then carries a `notice` that says which declaration it answered for and what the others are called, so you can ask again with a qualified name.
+
+**When the file has no such symbol, the answer is a result, not an error:**
+
+```json
+{
+	"symbol": "listInvoices",
+	"sourceFilePath": "src/invoices/repository.ts",
+	"found": false,
+	"reason": "symbol-not-in-file",
+	"notice": "\"listInvoices\" is not declared or used in src/invoices/repository.ts. Retry with a name from similarInFile, or with a filePath from declaredElsewhere.",
+	"similarInFile": [{ "name": "InvoiceRepository.listByCustomer", "kind": "method", "line": 42 }],
+	"declaredElsewhere": [
+		{ "name": "ListInvoicesUseCase.listInvoices", "kind": "method", "filePath": "src/invoices/use-case.ts", "line": 19 }
+	]
+}
+```
+
+- `similarInFile`: up to 8 names the file declares that are close to the one asked for (a typo, one name containing the other, a shared word of four letters or more). Each `name` can be passed back as `symbol`.
+- `declaredElsewhere`: up to 8 declarations of that exact name in other files of the workspace (`node_modules` and `*.d.ts` excluded), for the case where the name is right and the file is wrong.
+- `reason` is `symbol-not-in-file`, or `definition-not-resolved` when the name is used in the file but the type checker resolves it to no declaration (a member of an `any`, a dynamically built property).
+
+A `filePath` that does not exist is an invalid request: HTTP 400, JSON-RPC error `-32602`, with the message `file not found: <the path as you gave it>`.
 
 ### `findDefinitions`
 
@@ -176,12 +211,45 @@ Use before reading a large file. This is the fastest way to understand the file 
 
 Options:
 
-- `symbolKinds: string[]` — keep only the listed kinds (e.g. `["function", "class"]`).
+- `symbolKinds: string[]` — keep only the listed kinds (e.g. `["function", "class"]`, `["method"]`, `["import"]`). The filter applies to members too, and a container of another kind is kept when it carries members that were asked for: `["method"]` returns each class with its methods and nothing else.
 - `summaryOnly: boolean` (default `false`) — omit the `signature` field for each symbol. Use this on large schema files to keep the response under MCP token limits.
+
+The result groups the file's top-level symbols by kind in `symbolsByKind`, each with its name, line range and signature, in source order. A symbol that contains others lists them under `members`, grouped by kind the same way:
+
+- a **class** (or a class expression assigned to a variable) lists every member: `constructor`, `method`, `getter`, `setter`, `property`, parameter properties included;
+- a **namespace** (kind `module`) lists its declarations;
+- an **interface** and an **object literal** list their methods only. Their data fields are one `getSymbolContent` call away, and listing them would multiply the payload of a file of types;
+- a function lists nothing: its locals are not navigation targets.
+
+```json
+{
+	"filePath": "src/invoices/repository.ts",
+	"appliedKinds": [],
+	"symbolsByKind": {
+		"class": [
+			{
+				"name": "InvoiceRepository",
+				"startLine": 12, "startColumn": 1, "endLine": 96, "endColumn": 2,
+				"members": {
+					"constructor": [{ "name": "constructor", "startLine": 13, "startColumn": 3, "endLine": 13, "endColumn": 52 }],
+					"method": [{ "name": "findByCustomer", "startLine": 15, "startColumn": 3, "endLine": 40, "endColumn": 4 }]
+				}
+			}
+		]
+	},
+	"omittedImports": 9
+}
+```
+
+A member's name goes straight into `getSymbolContent` as `InvoiceRepository.findByCustomer`.
+
+**Import bindings are left out by default** (kind `import`): they are often most of a file's top-level names and locate no code. `omittedImports` says how many were left out, and `symbolKinds: ["import"]` lists them. Re-exports (`export { a } from './a'`) are kind `alias` and are always listed, so a barrel file still has an outline.
 
 ### `getSymbolContent`
 
-Use when you want the full declaration body of one symbol instead of the entire file.
+Use when you want the full declaration body of one symbol instead of the entire file. See [Naming a symbol in a file](#naming-a-symbol-in-a-file) for the names it takes and for what it answers when the file has no such symbol.
+
+The content is the declaration that was named and nothing around it: a method is the method, an interface member is that member, a namespace is the namespace. A name the file imports or re-exports is followed to the file that declares it, reported in `declarationFilePath`.
 
 Options:
 
@@ -399,7 +467,7 @@ The package can be exposed either as:
 
 ### Configuration notes (all clients)
 
-- **`--workspaceRoot=.` is passed once at startup.** Do **not** pass `workspaceRoot` in individual tool calls — the startup value is applied automatically. (For VS Code, use `${workspaceFolder}`.)
+- **`--workspaceRoot=.` is passed once at startup.** Do **not** pass `workspaceRoot` in individual tool calls — the startup value is applied automatically. (For VS Code, use `${workspaceFolder}`.) The MCP tool schemas say the same: `workspaceRoot` is optional when the server was started with a root, and required only when it was not.
 - **Deferred tools:** some clients load MCP tool schemas on demand. If the `mcp__code-intel__*` tools aren't visible yet, have the agent load them first (in Claude Code, via `ToolSearch`); the server's `initialize.instructions` also prompt their use.
 - **First call is slow, the rest are fast:** the first semantic call builds the TypeScript program (a few seconds on a large repo), then it's cached for the session. The *module graph* behind `impactedFiles` and `dependencyGraph` outlives the session: the first call of a new server reads the graph the last one left in your user cache directory, which on a 4,200-file repository is ~1 s instead of ~11 s.
 - **The module-graph cache lives outside the repository**, one file per workspace root, named by a digest of that path: `%LOCALAPPDATA%\code-dev-intel\graph-cache\` on Windows, `$XDG_CACHE_HOME/code-dev-intel/graph-cache/` (or `~/.cache/…`) elsewhere.

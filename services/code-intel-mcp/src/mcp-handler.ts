@@ -31,12 +31,17 @@ const CODE_INTEL_USAGE_INSTRUCTIONS = [
   'and the exact symbol body, so you avoid grep noise and reading whole files (large context savings).',
   '',
   'Route by intent:',
+  '- you know a name but not its file -> findSymbol first, then the tools below with the file it returns',
   '- "where is X used / all usages / call sites" -> findReferences (type-checked, no false hits in comments/strings)',
   '- "where is X defined / declared / go to definition" -> findDefinitions',
   '- the full body of one function/class/type -> getSymbolContent (not Read of the whole file)',
-  "- a file's structure/members before a targeted read -> getFileOutline",
+  "- a file's structure, or the name of a class member, before a targeted read -> getFileOutline",
   '- who implements an interface/abstract/port -> findImplementations',
   '- what a file imports / coupling -> dependencyGraph; blast radius of changed files -> impactedFiles',
+  '',
+  'The tools that take filePath and symbol accept `Class.method`. When the file has no such symbol they',
+  'answer `found: false`: that is not a failure. Retry with a name from `similarInFile` or a file from',
+  '`declaredElsewhere` instead of falling back to Grep or Read.',
   '',
   'Use searchText or Grep only for non-symbol text (string literals, comments, config keys, TODOs).',
   'searchText matches literal text first and runs a regex only when that finds nothing; read `mode` and',
@@ -91,14 +96,21 @@ function createOptionInputSchema(descriptor: ToolOptionDescriptor): Record<strin
   return optionSchema;
 }
 
-function createMcpToolInputSchema(tool: ToolDescriptor): Record<string, unknown> {
+function createMcpToolInputSchema(tool: ToolDescriptor, hasStartupWorkspaceRoot: boolean): Record<string, unknown> {
   const properties: Record<string, unknown> = {};
-  const required = tool.requiredRequestFields.filter((field) => field !== 'options');
+  // A server started with a workspace root applies it to every call, so the schema must
+  // not make a caller send one: a validating client would otherwise reject the very call
+  // the README asks for.
+  const required = tool.requiredRequestFields.filter(
+    (field) => field !== 'options' && !(field === 'workspaceRoot' && hasStartupWorkspaceRoot)
+  );
 
   if (tool.requiredRequestFields.includes('workspaceRoot')) {
     properties.workspaceRoot = {
       type: 'string',
-      description: 'Absolute workspace path where the tool runs.'
+      description: hasStartupWorkspaceRoot
+        ? 'Leave out: the server uses the workspace root it was started with. Only for another root the server was configured to allow (absolute path).'
+        : 'Absolute workspace path where the tool runs. Required: this server was started without a workspace root.'
     };
   }
 
@@ -112,14 +124,16 @@ function createMcpToolInputSchema(tool: ToolDescriptor): Record<string, unknown>
   if (tool.requiredRequestFields.includes('symbol')) {
     properties.symbol = {
       type: 'string',
-      description: 'Symbol name to resolve in TypeScript sources.'
+      description: tool.requiredRequestFields.includes('filePath')
+        ? 'Name of a symbol declared or used in filePath. `Class.method` (or `namespace.fn`, `object.method`) picks a member.'
+        : 'Symbol name to look up across the workspace.'
     };
   }
 
   if (tool.requiredRequestFields.includes('filePath')) {
     properties.filePath = {
       type: 'string',
-      description: 'Path relative to workspaceRoot.'
+      description: 'File path relative to the workspace root.'
     };
   }
 
@@ -147,16 +161,17 @@ function createMcpToolInputSchema(tool: ToolDescriptor): Record<string, unknown>
   };
 }
 
-export function createMcpToolsListPayload(): {
+export function createMcpToolsListPayload(startupWorkspaceRoot?: string): {
   tools: Array<{ name: string; description: string; inputSchema: Record<string, unknown> }>;
 } {
+  const hasStartupWorkspaceRoot = typeof startupWorkspaceRoot === 'string' && startupWorkspaceRoot.length > 0;
   const describePayload = createToolsDescribePayload();
   const tools = describePayload.tools
     .filter((tool) => tool.name !== 'health')
     .map((tool) => ({
       name: tool.name,
       description: tool.description,
-      inputSchema: createMcpToolInputSchema(tool)
+      inputSchema: createMcpToolInputSchema(tool, hasStartupWorkspaceRoot)
     }));
 
   return { tools };
@@ -308,7 +323,7 @@ async function dispatchMcpMethod(requestBody: JsonRpcRequest, startupWorkspaceRo
       return createMcpNotificationResponse(requestBody);
     }
 
-    return createMcpSuccessResponse(id, requestBody, createMcpToolsListPayload());
+    return createMcpSuccessResponse(id, requestBody, createMcpToolsListPayload(startupWorkspaceRoot));
   }
 
   if (requestBody.method !== 'tools/call') {

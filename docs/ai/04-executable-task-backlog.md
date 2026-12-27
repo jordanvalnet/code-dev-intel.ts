@@ -206,6 +206,18 @@ Owner: tooling-agent
 - Make the tool description, the MCP `initialize` instructions and both READMEs say all of this.
 Status: done (2026-11-28)
 
+### T-029 A symbol that is not in the file is an answer, and the outline lists class members
+Owner: tooling-agent
+- The six tools that take `filePath` and `symbol` (`getSymbolContent`, `findDefinitions`, `findReferences`, `findImplementations`, `findCallers`, `findCallees`) answer `Internal error: symbol not found in source file` when the file has no such name. A caller reads that as a broken tool and falls back to text search, when the fix is a different name or a different file. Answer with a normal result instead: `found: false`, a `reason`, the closest names declared in the file (`similarInFile`) and where that name is declared in the rest of the workspace (`declaredElsewhere`).
+- Accept a qualified name (`Class.method`, `namespace.fn`, `object.method`), which is what `findSymbol`'s `containerName` leads a caller to write. When a bare name fits several declarations of the file, answer for the outermost one and say in `notice` which one that is and what the others are called.
+- Stop matching a name as raw text: a partial name (`findBy`) or a name that only appears in a comment used to be answered with whatever symbol sat at that position. `getSymbolContent` on a namespace returns the namespace, not the whole file, and on an interface member returns the member.
+- `getFileOutline` lists the members of a class (constructor, methods, accessors, properties), the declarations of a namespace, and the methods of an interface or of an object literal, nested under their container. A file whose code lives in a class used to come back as one entry.
+- `getFileOutline` leaves import bindings out by default (kind `import`, on request through `symbolKinds`) and says how many it left out. They were most of the payload and locate no code.
+- The MCP input schema declares `workspaceRoot` required only when the server was started without one, so the schema and the README ("do not pass it in tool calls") agree.
+- A `filePath` that does not exist is an invalid request (HTTP 400, JSON-RPC `-32602`) naming the path as given, not an internal error naming an absolute path.
+- Make the tool descriptions, the MCP `initialize` instructions and both READMEs say all of this.
+Status: done (2026-12-27)
+
 ## Agent execution card (for each task)
 
 - Read: context + architecture + memory protocol.
