@@ -435,3 +435,13 @@ LOCK: none
 - Risks: The attestation was read from the registry metadata, not verified cryptographically on the consumer side. Projects that pin an older exact version keep the `Internal error` answers and the outline without members until they upgrade, and have to read "Changed" in the changelog when they do.
 - Next: none for T-029.
 - Blockers: none
+
+## [2026-12-30T05:31:04Z] security-patch | T-025
+- Status: done
+- Summary: Automated security patch. `pnpm audit` reported 1 advisory (1 moderate); 1 fixed, in minimatch. Only the lockfile changed: nothing a consumer installs is affected, and no release is needed.
+- Decisions: (1) `pnpm audit --fix update` re-resolved the lockfile within the declared ranges and raised the range of each affected direct dependency to the version it picked.
+- Files: docs/ai/memory/AGENT_MEMORY.md, pnpm-lock.yaml
+- Evidence: `pnpm audit` before: 1 moderate; after: none. Gates on linux, Node 24.24.0: `pnpm install --frozen-lockfile`, `pnpm lint`, `pnpm type-check`, `pnpm test`, `pnpm build` all exit 0.
+- Risks: none known
+- Next: Merge. No release is needed.
+- Blockers: none
